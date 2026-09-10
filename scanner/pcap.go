@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,15 +26,19 @@ type PassiveHost struct {
 
 // PassiveScanner accumulates host intelligence from captured packets.
 type PassiveScanner struct {
-	hosts         map[string]*PassiveHost
-	neighbors     []NeighborInfo
-	ripInfos      []RIPInfo
-	bgpPeers      []BGPInfo
-	ospfNeighbors []OSPFInfo
-	mu            sync.Mutex
+	hosts          map[string]*PassiveHost
+	neighbors      []NeighborInfo
+	ripInfos       []RIPInfo
+	bgpPeers       []BGPInfo
+	ospfNeighbors  []OSPFInfo
+	mu             sync.Mutex
 	starlarkEngine *StarlarkEngine
-	starlarkSem   chan struct{} // bounds concurrent Starlark goroutines
-	wpaDecrypter  *WPADecrypter
+	report         CaptureReport
+	maxEvents      int
+	packetCount    int
+	maxHosts       int
+	droppedHosts   int
+	wpaDecrypter   *WPADecrypter
 }
 
 // NewPassiveScanner returns an initialised PassiveScanner.
@@ -45,66 +50,64 @@ func NewPassiveScanner(engine *StarlarkEngine) *PassiveScanner {
 		bgpPeers:       []BGPInfo{},
 		ospfNeighbors:  []OSPFInfo{},
 		starlarkEngine: engine,
-		starlarkSem:    make(chan struct{}, 16),
+		maxEvents:      10000,
+		maxHosts:       65536,
 	}
 }
 
 // EnableWPA2Decryption arms the scanner to decrypt WPA2-PSK traffic.
 func (ps *PassiveScanner) EnableWPA2Decryption(ssid, passphrase string) error {
+	if len(ssid) < 1 || len(ssid) > 32 || len(passphrase) < 8 || len(passphrase) > 63 {
+		return fmt.Errorf("WPA2 requires SSID of 1-32 bytes and passphrase of 8-63 bytes")
+	}
 	ps.wpaDecrypter = NewWPADecrypter(ssid, passphrase)
 	return nil
 }
 
 // SniffNetwork listens on iface for duration and returns discovered hosts.
 func (ps *PassiveScanner) SniffNetwork(ctx context.Context, iface string, duration time.Duration, monitorMode bool) ([]PassiveHost, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if iface == "" || duration <= 0 {
+		return nil, fmt.Errorf("interface and positive capture duration are required")
+	}
 	inactive, err := pcap.NewInactiveHandle(iface)
 	if err != nil {
-		return nil, fmt.Errorf("could not create inactive handle: %v", err)
+		return nil, err
 	}
 	defer inactive.CleanUp()
-
 	if monitorMode {
 		if err = inactive.SetRFMon(true); err != nil {
-			log.Printf("Warning: failed to set monitor mode: %v", err)
+			return nil, fmt.Errorf("monitor mode: %w", err)
 		}
 	}
-	if err = inactive.SetSnapLen(1600); err != nil {
+	if err = inactive.SetSnapLen(65535); err != nil {
 		return nil, err
 	}
 	if err = inactive.SetPromisc(true); err != nil {
 		return nil, err
 	}
-	if err = inactive.SetTimeout(pcap.BlockForever); err != nil {
+	// gopacket puts positive-timeout handles into nonblocking mode and polls.
+	if err = inactive.SetTimeout(100 * time.Millisecond); err != nil {
 		return nil, err
 	}
-
 	handle, err := inactive.Activate()
 	if err != nil {
-		return nil, fmt.Errorf("failed to open pcap on %s: %w", iface, err)
+		return nil, err
 	}
 	defer handle.Close()
-
-	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
-	log.Printf("Listening passively on %s for %v...", iface, duration)
-
-	timeout := time.After(duration)
-	for {
-		select {
-		case <-ctx.Done():
-			return ps.getResults(), nil
-		case <-timeout:
-			return ps.getResults(), nil
-		case packet := <-packetSource.Packets():
-			if packet != nil {
-				ps.processPacket(packet)
-			}
-		}
-	}
+	err = ps.consume(ctx, handle, handle.LinkType(), time.Now().Add(duration))
+	return ps.getResults(), err
 }
 
 func (ps *PassiveScanner) processPacket(packet gopacket.Packet) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
+	ps.observePacket(packet)
+	if e := packet.ErrorLayer(); e != nil && ps.starlarkEngine != nil {
+		ps.starlarkEngine.EvalMalformed("", "", e.Error().Error())
+	}
 
 	var srcIP, dstIP string
 	var srcMAC string
@@ -169,6 +172,10 @@ func (ps *PassiveScanner) processPacket(packet gopacket.Packet) {
 		}
 	}
 
+	if _, exists := ps.hosts[srcIP]; !exists && len(ps.hosts) >= ps.maxHosts {
+		ps.droppedHosts++
+		return
+	}
 	host := ps.getOrCreateHost(srcIP)
 	if srcMAC != "" && host.MAC == "" {
 		host.MAC = srcMAC
@@ -211,7 +218,7 @@ func (ps *PassiveScanner) processPacket(packet gopacket.Packet) {
 			ps.addProtocol(host, "TLS")
 		}
 
-	// ── L4: UDP ──────────────────────────────────────────────────────────────
+		// ── L4: UDP ──────────────────────────────────────────────────────────────
 	} else if udpLayer := packet.Layer(layers.LayerTypeUDP); udpLayer != nil {
 		udp, _ := udpLayer.(*layers.UDP)
 		ps.addProtocol(host, "UDP")
@@ -225,7 +232,7 @@ func (ps *PassiveScanner) processPacket(packet gopacket.Packet) {
 			}
 		}
 
-	// ── L4: ICMP ─────────────────────────────────────────────────────────────
+		// ── L4: ICMP ─────────────────────────────────────────────────────────────
 	} else if packet.Layer(layers.LayerTypeICMPv4) != nil {
 		ps.addProtocol(host, "ICMP")
 		if app := packet.ApplicationLayer(); app != nil {
@@ -240,17 +247,9 @@ func (ps *PassiveScanner) processPacket(packet gopacket.Packet) {
 		}
 	}
 
-	// Pass malformed packets to Starlark plugins (bounded goroutines).
-	if errLayer := packet.ErrorLayer(); errLayer != nil && ps.starlarkEngine != nil {
-		errMsg := fmt.Sprintf("%v", errLayer.Error())
-		select {
-		case ps.starlarkSem <- struct{}{}:
-			go func() {
-				defer func() { <-ps.starlarkSem }()
-				ps.starlarkEngine.EvalMalformed(srcIP, srcMAC, errMsg)
-			}()
-		default:
-		}
+	if ps.starlarkEngine != nil {
+		ps.starlarkEngine.EvalPassiveHost(*host)
+
 	}
 
 	_ = dstIP
@@ -259,57 +258,68 @@ func (ps *PassiveScanner) processPacket(packet gopacket.Packet) {
 // extractTLSSNI parses a TLS ClientHello and returns the SNI value, or "" if
 // the record is not a ClientHello or does not contain an SNI extension.
 func extractTLSSNI(payload []byte) string {
-	// TLS record layer: ContentType(1) + Version(2) + Length(2)
-	if len(payload) < 5 || payload[0] != 0x16 {
+	if len(payload) < 9 || payload[0] != 22 || payload[5] != 1 {
 		return ""
 	}
-	// Handshake layer: HandshakeType(1) + Length(3), starts at byte 5.
-	if len(payload) < 9 || payload[5] != 0x01 { // 0x01 = ClientHello
+	recordLen := int(binary.BigEndian.Uint16(payload[3:5]))
+	if recordLen < 4 || recordLen > len(payload)-5 {
 		return ""
 	}
-	offset := 9 // start of ClientHello body
-	// ProtocolVersion(2) + Random(32)
-	offset += 2 + 32
+	payload = payload[:5+recordLen]
+	handshakeLen := int(payload[6])<<16 | int(payload[7])<<8 | int(payload[8])
+	if handshakeLen > len(payload)-9 {
+		return ""
+	}
+	payload = payload[:9+handshakeLen]
+	offset := 43
 	if len(payload) <= offset {
 		return ""
 	}
-	// SessionID
-	sessionIDLen := int(payload[offset])
-	offset += 1 + sessionIDLen
-	if len(payload) < offset+2 {
+	offset += 1 + int(payload[offset])
+	if offset+2 > len(payload) {
 		return ""
 	}
-	// CipherSuites
-	cipherSuitesLen := int(binary.BigEndian.Uint16(payload[offset:]))
-	offset += 2 + cipherSuitesLen
-	if len(payload) < offset+1 {
+	cipherLen := int(binary.BigEndian.Uint16(payload[offset:]))
+	offset += 2 + cipherLen
+	if offset >= len(payload) {
 		return ""
 	}
-	// CompressionMethods
-	compressionLen := int(payload[offset])
-	offset += 1 + compressionLen
-	// Extensions
-	if len(payload) < offset+2 {
+	offset += 1 + int(payload[offset])
+	if offset+2 > len(payload) {
 		return ""
 	}
-	extTotalLen := int(binary.BigEndian.Uint16(payload[offset:]))
+	extLen := int(binary.BigEndian.Uint16(payload[offset:]))
 	offset += 2
-	end := offset + extTotalLen
-	for offset+4 <= end && offset+4 <= len(payload) {
-		extType := binary.BigEndian.Uint16(payload[offset:])
-		extDataLen := int(binary.BigEndian.Uint16(payload[offset+2:]))
+	end := offset + extLen
+	if end > len(payload) {
+		return ""
+	}
+	for offset+4 <= end {
+		kind := binary.BigEndian.Uint16(payload[offset:])
+		size := int(binary.BigEndian.Uint16(payload[offset+2:]))
 		offset += 4
-		if offset+extDataLen > len(payload) {
-			break
+		if offset+size > end {
+			return ""
 		}
-		if extType == 0x0000 && extDataLen >= 5 { // SNI extension
-			// ServerNameList: length(2) + NameType(1) + NameLength(2) + Name
-			nameLen := int(binary.BigEndian.Uint16(payload[offset+3:]))
-			if offset+5+nameLen <= len(payload) {
-				return string(payload[offset+5 : offset+5+nameLen])
+		ext := payload[offset : offset+size]
+		if kind == 0 {
+			if len(ext) < 2 || int(binary.BigEndian.Uint16(ext[:2])) != len(ext)-2 {
+				return ""
+			}
+			for pos := 2; pos+3 <= len(ext); {
+				nameType := ext[pos]
+				n := int(binary.BigEndian.Uint16(ext[pos+1 : pos+3]))
+				pos += 3
+				if pos+n > len(ext) {
+					return ""
+				}
+				if nameType == 0 {
+					return string(ext[pos : pos+n])
+				}
+				pos += n
 			}
 		}
-		offset += extDataLen
+		offset += size
 	}
 	return ""
 }
@@ -317,39 +327,57 @@ func extractTLSSNI(payload []byte) string {
 // ── Helper methods ────────────────────────────────────────────────────────────
 
 func (ps *PassiveScanner) addNeighbor(ni NeighborInfo) {
-	for _, existing := range ps.neighbors {
+	for i, existing := range ps.neighbors {
 		if existing.ChassisID == ni.ChassisID && existing.PortID == ni.PortID && existing.Protocol == ni.Protocol {
+			ps.neighbors[i] = ni
 			return
 		}
 	}
-	ps.neighbors = append(ps.neighbors, ni)
+	if len(ps.neighbors) < 65536 {
+		ps.neighbors = append(ps.neighbors, ni)
+	}
 }
 
 func (ps *PassiveScanner) addRIPInfo(info RIPInfo) {
-	for _, existing := range ps.ripInfos {
+	for i, existing := range ps.ripInfos {
 		if existing.Source == info.Source && existing.Destination == info.Destination {
+			ps.ripInfos[i] = info
 			return
 		}
 	}
-	ps.ripInfos = append(ps.ripInfos, info)
+	if len(ps.ripInfos) < 65536 {
+		ps.ripInfos = append(ps.ripInfos, info)
+	}
 }
 
 func (ps *PassiveScanner) addBGPInfo(info BGPInfo) {
-	for _, existing := range ps.bgpPeers {
-		if existing.Asn == info.Asn && existing.NeighborIp == info.NeighborIp {
+	for i, existing := range ps.bgpPeers {
+		if existing.NeighborIp == info.NeighborIp {
+			if info.Asn != 0 {
+				ps.bgpPeers[i].Asn = info.Asn
+			}
+			ps.bgpPeers[i].Nlri = uniqueStrings(append(existing.Nlri, info.Nlri...))
+			if len(ps.bgpPeers[i].Nlri) > 4096 {
+				ps.bgpPeers[i].Nlri = ps.bgpPeers[i].Nlri[:4096]
+			}
 			return
 		}
 	}
-	ps.bgpPeers = append(ps.bgpPeers, info)
+	if len(ps.bgpPeers) < 65536 {
+		ps.bgpPeers = append(ps.bgpPeers, info)
+	}
 }
 
 func (ps *PassiveScanner) addOSPFInfo(info OSPFInfo) {
-	for _, existing := range ps.ospfNeighbors {
+	for i, existing := range ps.ospfNeighbors {
 		if existing.RouterId == info.RouterId && existing.AreaId == info.AreaId {
+			ps.ospfNeighbors[i] = info
 			return
 		}
 	}
-	ps.ospfNeighbors = append(ps.ospfNeighbors, info)
+	if len(ps.ospfNeighbors) < 65536 {
+		ps.ospfNeighbors = append(ps.ospfNeighbors, info)
+	}
 }
 
 func fingerprintOS(ttl uint8, windowSize uint16, options []layers.TCPOption) string {
@@ -389,8 +417,7 @@ func (ps *PassiveScanner) getOrCreateHost(ip string) *PassiveHost {
 	return h
 }
 
-// addProtocol appends proto to the host's protocol list (deduplicating), then
-// fires any loaded Starlark plugins asynchronously with a bounded semaphore.
+// addProtocol appends a deduplicated protocol. Plugins run once after packet processing.
 func (ps *PassiveScanner) addProtocol(h *PassiveHost, proto string) {
 	for _, p := range h.L7Protocols {
 		if p == proto {
@@ -399,18 +426,6 @@ func (ps *PassiveScanner) addProtocol(h *PassiveHost, proto string) {
 	}
 	h.L7Protocols = append(h.L7Protocols, proto)
 
-	if ps.starlarkEngine != nil {
-		snapshot := *h // copy before goroutine
-		select {
-		case ps.starlarkSem <- struct{}{}:
-			go func() {
-				defer func() { <-ps.starlarkSem }()
-				ps.starlarkEngine.EvalPassiveHost(snapshot)
-			}()
-		default:
-			// semaphore full; skip this evaluation rather than unbounded growth
-		}
-	}
 }
 
 func (ps *PassiveScanner) addHostname(h *PassiveHost, hostname string) {
@@ -435,7 +450,13 @@ func (ps *PassiveScanner) getResults() []PassiveHost {
 	defer ps.mu.Unlock()
 	res := make([]PassiveHost, 0, len(ps.hosts))
 	for _, h := range ps.hosts {
-		res = append(res, *h)
+		copyHost := *h
+		copyHost.L7Protocols = append([]string(nil), h.L7Protocols...)
+		copyHost.Hostnames = append([]string(nil), h.Hostnames...)
+		sort.Strings(copyHost.L7Protocols)
+		sort.Strings(copyHost.Hostnames)
+		res = append(res, copyHost)
 	}
+	sort.Slice(res, func(i, j int) bool { return res[i].IP < res[j].IP })
 	return res
 }

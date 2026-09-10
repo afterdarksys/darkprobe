@@ -1,266 +1,247 @@
 # DarkProbe
 
-A powerful network reconnaissance and security testing utility for discovering hosts, fingerprinting operating systems, and performing advanced network diagnostics.
+Network discovery, change monitoring, offline packet diagnosis, and topology
+observation for networks you administer. Runs as a Go CLI or an authenticated
+gRPC daemon.
 
-## Features
+## Build and test
 
-### Core Functionality
-- **Network Discovery** - Automated subnet detection and host enumeration with OS fingerprinting
-- **Passive Network Sniffing** - Capture and analyze live traffic for protocol detection and hostname discovery
-- **WPA2-PSK Decryption** - Real-time wireless traffic decryption via 4-way handshake capture
-- **Neighbor Discovery** - CDP/LLDP passive detection for network topology mapping
-- **Routing Protocol Visibility** - Monitor RIP, BGP, and OSPF routing updates
-- **Telemetry Reporting** - Centralized intelligence gathering via darkapi.io integration
-- **Remote Execution** - gRPC daemon mode with mTLS and JWT authentication
+Requires Go 1.25+ and libpcap headers/library. macOS supplies libpcap through its
+SDK; on Debian/Ubuntu install `libpcap-dev`.
 
-### Advanced Testing Modules
-
-#### Authentication Testing
-- **RADIUS** - Test RADIUS authentication directly via Access-Request packets
-- **802.1X EAPOL** - Inject EAPOL-Start frames to test switch port authentication requirements
-
-#### Network Diagnostics
-- **DNS Trace** - Perform recursive DNS resolution tracing from root to authoritative nameservers
-- **UDP Jitter** - High-frequency UDP probing to measure network jitter and packet timing
-- **SIP Discovery** - Active SIP OPTIONS scanning to discover PBX/SBC systems and supported methods
-- **TLS/SSL Inspection** - Deep certificate chain inspection and validation
-
-### Extensibility
-- **Starlark Plugin System** - Write custom packet inspection logic in Starlark for threat hunting and anomaly detection
-- **Anomaly Detection Engine** - Built-in pattern recognition for suspicious network activity
-
-## Installation
-
-### Prerequisites
-- Go 1.24+
-- Root/CAP_NET_RAW capabilities for packet capture features
-
-### Build from Source
-```bash
-./build.sh
+```sh
+./build.sh                       # builds bin/darkprobe and bin/darkprobed
+./build.sh test                  # race-enabled tests and go vet
+python3 tests/cli_smoke.py ./bin/darkprobe
 ```
 
-Or manually:
-```bash
-go build -o darkprobe
+Tests use generated captures and local listeners. They do not scan external
+networks. Live capture needs root or the appropriate capture capabilities.
+`PREFIX=/your/path ./build.sh install` installs both binaries without invoking
+sudo automatically.
+
+## Discover and save trustworthy observations
+
+```sh
+./bin/darkprobe discover --subnet 192.168.1.0/24 \
+  --ports 22,80,443 --concurrency 100 --timeout 800ms --no-dns \
+  --vantage office-lan --snapshot baseline.json --json
+
+# Run again later with the same settings:
+./bin/darkprobe discover --subnet 192.168.1.0/24 \
+  --ports 22,80,443 --concurrency 100 --timeout 800ms --no-dns \
+  --vantage office-lan --snapshot current.json
+
+./bin/darkprobe diff baseline.json current.json --json
 ```
 
-## Usage
+Only hosts with an open selected TCP port are reported. OS labels are heuristics.
+Discovery supports IPv4 and small IPv6 subnets, with at most 65,536 addresses per
+scan and 1–1,024 workers. IPv4 /31 and /32 retain all addresses. IPv6 does not
+exclude network/broadcast addresses. Ctrl-C cancels pending network work.
 
-### Basic Network Discovery
-Auto-detect and scan your local subnet:
-```bash
-./darkprobe
+`--timeout` controls TCP probes and reverse DNS. SSH banner reads have a separate
+one-second limit. `--no-dns` avoids reverse lookups. Ports are validated,
+deduplicated, and sorted.
+
+`--json` prints results; `--output FILE` atomically saves the result. Discovery
+results remain compatible host arrays. `--snapshot FILE` separately saves a
+versioned observation with scope, timestamps, completion status, and evidence.
+Use different paths for output and snapshot. Snapshot files are created with
+owner-only permissions, and failed writes preserve previous contents.
+
+Snapshot comparisons require identical vantage point, subnet, port selection,
+concurrency, timeout, DNS/TLS settings, and chronological, non-overlapping,
+completed runs. Cancelled local runs can be saved as incomplete snapshots and
+are rejected by comparisons. Legacy host-array comparisons remain available,
+but cannot verify scope or completion; mixing arrays and snapshots is rejected.
+A missing host or port is an observation, not proof of removal.
+
+### Include service certificate evidence
+
+```sh
+./bin/darkprobe discover --subnet 192.168.1.0/24 \
+  --ports 22,443,8443 --tls-ports 443,8443 \
+  --vantage office-lan --snapshot services.json
 ```
 
-Specify a subnet manually:
-```bash
-./darkprobe --subnet 192.168.1.0/24
+TLS inspection only contacts the selected ports that were found open, and uses
+the discovered IP directly. Snapshots retain certificate SHA-256 fingerprints,
+subject/issuer, validity dates, negotiated TLS version/cipher, chain verification
+results, and inspection errors. Individual TLS failures do not turn successful
+TCP discovery into missing hosts. Each TLS attempt is bounded to five seconds.
+
+## Monitor persistent changes
+
+```sh
+# Repeated observations against a fixed baseline:
+./bin/darkprobe monitor baseline.json scan-2.json scan-3.json --confirm 2
+
+# Collect observations continuously (Ctrl-C stops):
+./bin/darkprobe watch --subnet 192.168.1.0/24 --ports 22,80,443 \
+  --no-dns --vantage office-lan --interval 1m --confirm 2 --state-dir ./observations
+
+# Or collect exactly five scans, including the baseline:
+./bin/darkprobe watch --subnet 192.168.1.0/24 --ports 22,80,443 \
+  --no-dns --vantage office-lan --interval 1m --count 5 --state-dir ./observations
 ```
 
-### Passive Network Sniffing
-Requires root privileges for packet capture:
-```bash
-sudo ./darkprobe sniff --interface en0 --duration 60s
+Monitoring reports added/missing hosts, opened/missing ports, and changed
+hostname/OS/MAC observations. Alerts carry pending/confirmed status, the required
+and observed counts, observation timestamps, previous/current values, and the
+reason. Reappearance clears a missing-host streak; differing metadata values do
+not accumulate toward the same alert.
+
+Each watch invocation creates a fresh baseline and timestamped snapshots. The
+interval is the wait after a scan completes. Confirmed alerts are emitted as
+JSON lines once per continuous occurrence; recovered changes can alert again.
+Watch retains a bounded confirmation window (1–100 scans) and persists full
+history on disk. It stops on scan/storage errors and does not send telemetry.
+For historical analysis, pass saved snapshots to `monitor`; filenames are sorted
+by their recorded timestamps. Duplicate/overlapping observations are rejected.
+
+## Device and service identity timelines
+
+```sh
+./bin/darkprobe timeline observations/*.json --output timeline.json
 ```
 
-Enable wireless monitor mode:
-```bash
-sudo ./darkprobe sniff --interface en0 --monitor-mode --duration 60s
+The timeline tracks observations by vantage point with explicit evidence,
+confidence, and conflicts. Unique repeated MAC observations can link an address
+change; a changed MAC at the same IP creates a separate identity with a conflict.
+Shared MACs are ambiguous. Matching service names plus certificate fingerprints
+can suggest the same service across IPs, but a shared certificate alone does not
+merge devices. These are correlations, not hardware identity guarantees.
+
+DNS answer bindings are used only within their observed TTL. Queried DNS names,
+HTTP Host headers, and TLS SNI on client traffic are not treated as the client's
+identity. Capture and discovery snapshots can both contribute observations.
+
+## Capture and replay
+
+```sh
+sudo ./bin/darkprobe sniff --interface en0 --duration 30s \
+  --vantage office-lan --snapshot capture.json --output capture-report.json
+
+./bin/darkprobe replay incident.pcap --interface en0 --vantage office-lan \
+  --snapshot replay.json --output replay-report.json
+
+./bin/darkprobe replay incident.pcapng --plugin-dir ./plugins
 ```
 
-Decrypt WPA2-PSK encrypted traffic (requires 4-way handshake):
-```bash
-sudo ./darkprobe sniff --interface en0 --monitor-mode --wpa-ssid "MyNetwork" --wpa-psk "MyPassphrase"
+Live and offline analysis share the same packet processing. Reports include
+passive hosts, DNS queries/answers/failures, TCP SYN/SYN-ACK/reset events, visible
+TLS ClientHello names and plaintext alerts, malformed packet details,
+CDP/LLDP neighbors, RIPv2 responses, BGP observations, and OSPF packet metadata.
+Nearby DNS answers and matching transport flows have related event IDs. This
+links observations without claiming a proven cause for a failure.
+
+Replay accepts classic PCAP and PCAPNG with one link type and runs without
+network access. Capture timestamps drive replay snapshots. Empty captures can
+be reported but cannot become a timestamped snapshot. Replayed snapshots use a
+zero configured capture duration; live snapshots retain their requested duration.
+Compare captures from matching sources/settings, not live and replay snapshots
+with different scope metadata.
+
+Live capture uses timed nonblocking reads so idle interfaces do not prevent
+cancellation or duration expiry. EOF/read errors terminate processing. Plugins
+run serially once per processed host packet and finish before return; each
+Starlark execution is limited to 100,000 steps. Missing/broken plugin files are
+errors, and runtime plugin errors appear in the report. Captures retain at most
+10,000 diagnostic events and 65,536 hosts; dropped events/hosts are counted.
+
+### Wireless analysis
+
+```sh
+sudo ./bin/darkprobe sniff --interface en0 --monitor-mode --duration 30s \
+  --wpa-ssid MyNetwork --wpa-psk MyPassphrase
 ```
 
-Load custom Starlark plugins:
-```bash
-sudo ./darkprobe sniff --interface en0 --plugin-dir ./plugins
+Monitor mode must be supported by the interface. WPA2-PSK decryption remains
+experimental: malformed-frame checks and fuzz tests do not establish full
+handshake validation, replay protection, or correct decryption for every QoS
+mode. WPA2-Enterprise, WPA3-SAE, and WDS decryption are not implemented. See
+[TODO](TODO) for protocol boundaries.
+
+## Topology-aware incident comparison
+
+```sh
+./bin/darkprobe topology capture-before.json capture-after.json \
+  baseline.json current.json --output incident.json
 ```
 
-View discovered CDP/LLDP neighbors:
-```bash
-# Neighbors are automatically detected during sniffing
-sudo ./darkprobe sniff --interface en0 --duration 30s
+Provide at least two compatible snapshots per vantage/interface/kind group.
+The report shows neighbor and routing changes, service changes, and the first
+observation time of each comparison, sorted across segments. Discovery changes
+can include nearby neighbor evidence from captures at the same vantage, up to
+five minutes earlier. Missing neighbor data is explicit; the tool does not infer
+a physical forwarding path or claim that the earliest observation is the cause.
+Clock synchronization matters when comparing multiple vantage points.
+
+BGP parsing handles complete messages within individual TCP segments, not TCP
+reassembly or a full routing table. TLS replay does not decrypt encrypted alerts
+or reconstruct fragmented ClientHellos. Routing data represents observed
+advertisements and packet metadata.
+
+## Structured diagnostics
+
+```sh
+./bin/darkprobe cert example.com --port 443
+./bin/darkprobe dns-trace example.com
+./bin/darkprobe jitter 192.168.1.1 --port 33434 --count 100 --interval 10
+./bin/darkprobe sip 192.168.1.100 --port 5060 --udp
+./bin/darkprobe radius --server 192.168.1.1:1812 --secret SECRET --user USER --pass PASS
+sudo ./bin/darkprobe eapol --interface eth0
 ```
 
-### RADIUS Authentication Testing
-```bash
-./darkprobe radius --server 192.168.1.1:1812 --secret MySecret --user testuser --pass testpass
+Diagnostics return structured JSON, support `--output`, and return nonzero exit
+status for execution failures. DNS tracing records referrals/answers and notes
+when missing glue requires the system resolver. Jitter requires a UDP echo
+service and counts only exact current-probe echoes; absent echoes cannot
+distinguish filtering from packet loss. TLS inspection returns the received
+chain even if verification fails, with `verified: false` and an explanation.
+EAPOL results establish injection completion, not switch authentication state.
+
+## Remote daemon
+
+```sh
+sudo ./bin/darkprobed --listen localhost:50051 \
+  --cert server.crt --key server.key --ca ca.crt --jwt-secret SHARED_SECRET
+
+./bin/darkprobe discover --daemon-addr localhost:50051 \
+  --tls ca.crt --client-cert client.crt --client-key client.key --jwt token.json \
+  --subnet 192.168.1.0/24 --ports 22,443 --timeout 500ms --no-dns \
+  --vantage office-daemon --snapshot remote.json
 ```
 
-### 802.1X EAPOL Testing
-Inject EAPOL-Start frames to test port-based authentication:
-```bash
-sudo ./darkprobe eapol --interface eth0
-```
+`token.json` contains `{"token":"SIGNED_JWT"}`. Both client certificates and a
+signed HMAC JWT are required. Unary and streaming RPCs enforce JWT checks.
+`discover`, `watch`, `sniff`, and `cert` support remote execution; local analysis
+commands reject remote flags. Discovery options and complete structured results
+cross the RPC boundary. Upgrade both binaries together for snapshot support.
 
-### DNS Trace
-Trace DNS resolution from root nameservers:
-```bash
-./darkprobe dns-trace example.com
-```
+The daemon implements `Capture`, `GetNeighbors`, `GetRIPInfo`, `GetBGPInfo`, and
+`GetOSPFInfo`. Each topology RPC performs a bounded capture using its interface
+and duration (default 30 seconds); no hidden long-running collector is assumed.
+Legacy streaming `Sniff` remains available. Plugins load locally, not through
+remote file paths. Daemon shutdown allows five seconds for graceful completion
+before stopping remaining RPCs.
 
-### Network Jitter Testing
-```bash
-./darkprobe jitter 192.168.1.1 --port 33434 --count 100 --interval 10
-```
+The authoritative schema is `proto/darkprobe.proto`. With `protoc`,
+`protoc-gen-go`, and `protoc-gen-go-grpc` installed, regenerate using
+`scripts/generate-proto.sh`; it writes only to `proto/`.
 
-### SIP Discovery
-```bash
-./darkprobe sip 192.168.1.100 --port 5060 --udp
-```
+## Telemetry
 
-### TLS Certificate Inspection
-```bash
-./darkprobe cert example.com --port 443
-```
+`discover` and `sniff` report to the configured `--endpoint` when `--api-key` or
+`DARKAPI_TOKEN` is supplied. Set `--endpoint ''` to disable reporting. Offline
+commands and `watch` do not send telemetry. No network credentials are stored in
+snapshots.
 
-## Daemon Mode
+## Project status
 
-DarkProbe supports remote execution via a gRPC daemon with mTLS and JWT authentication.
-
-### Starting the Daemon
-
-```bash
-sudo ./darkprobed \
-  --listen localhost:50051 \
-  --cert /path/to/server.crt \
-  --key /path/to/server.key \
-  --ca /path/to/ca.crt \
-  --jwt-secret "your-shared-secret"
-```
-
-### Connecting as a Client
-
-All commands support remote execution by specifying daemon connection parameters:
-
-```bash
-./darkprobe discover \
-  --daemon-addr localhost:50051 \
-  --tls /path/to/ca.crt \
-  --jwt /path/to/token.json \
-  --subnet 192.168.1.0/24
-```
-
-JWT token file format (`token.json`):
-```json
-{
-  "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-}
-```
-
-Remote sniffing with WPA2 decryption:
-```bash
-./darkprobe sniff \
-  --daemon-addr localhost:50051 \
-  --tls /path/to/ca.crt \
-  --jwt /path/to/token.json \
-  --interface en0 \
-  --monitor-mode \
-  --wpa-ssid "TargetNetwork" \
-  --wpa-psk "Passphrase123"
-```
-
-## Telemetry Reporting
-
-DarkProbe can report findings to darkapi.io for centralized intelligence:
-
-```bash
-export DARKAPI_TOKEN="your-api-key"
-./darkprobe --subnet 192.168.1.0/24 --endpoint https://api.darkapi.io/api/v1/darkprobe/telemetry
-```
-
-Or specify the API key directly:
-```bash
-./darkprobe --subnet 192.168.1.0/24 --api-key your-api-key
-```
-
-## Starlark Plugin Development
-
-Create custom packet inspection logic by writing Starlark scripts. Example plugin:
-
-```python
-def process_packet(pkt):
-    print("Processing packet from: " + pkt["ip"])
-
-    # Threat hunting logic
-    if "802.1X (EAPOL)" in pkt.get("protocols", []):
-        print(">>> ALERT: EAPOL handshake from " + pkt["mac"])
-
-    if pkt.get("os"):
-        print("Detected OS: " + pkt["os"])
-```
-
-Place your `.star` files in the `plugins/` directory or specify a custom path with `--plugin-dir`.
-
-## Architecture
-
-```
-darkprobe/
-├── cmd/
-│   └── darkprobed/      # gRPC daemon server
-├── scanner/             # Core scanning and detection engines
-│   ├── discover.go       # Active network discovery
-│   ├── pcap.go          # Passive packet capture (802.11 & Ethernet)
-│   ├── wpa2_decrypt.go  # WPA2-PSK CCMP decryption
-│   ├── neighbor.go      # CDP/LLDP neighbor discovery
-│   ├── proto_types.go   # Routing protocol data structures
-│   ├── starlark_engine.go  # Plugin runtime
-│   ├── anomaly_engine.go   # Threat detection
-│   └── *_tester.go      # Protocol-specific testers
-├── reporter/            # Telemetry reporting
-├── proto/              # gRPC protocol definitions
-│   ├── darkprobe.proto  # Service definitions
-│   └── *.pb.go         # Generated gRPC code
-└── main.go             # CLI client
-```
-
-### Key Components
-
-- **WPA2 Decryptor**: Captures EAPOL 4-way handshakes and derives PTK using PBKDF2 + PRF-512 for real-time AES-CCMP decryption
-- **gRPC Service**: mTLS-secured remote execution with JWT authentication
-- **Passive Scanner**: 802.11 monitor mode support with protocol fingerprinting
-- **Neighbor Discovery**: Automatic CDP/LLDP parsing for network topology mapping
-
-## Security Considerations
-
-DarkProbe is designed for authorized security testing, network auditing, and defensive security research. Usage scenarios include:
-
-- Internal network security audits
-- Penetration testing engagements (with authorization)
-- Network troubleshooting and diagnostics
-- Security research and CTF challenges
-- Defensive security monitoring
-- Wireless security assessments (authorized networks only)
-
-### Wireless Decryption
-
-The WPA2-PSK decryption feature requires:
-- Valid network credentials (SSID + passphrase)
-- Capture of the 4-way EAPOL handshake
-- Monitor mode support on the wireless interface
-
-This feature is intended for:
-- Testing security of networks you own/manage
-- Authorized penetration testing engagements
-- Defensive monitoring of your own infrastructure
-
-### Daemon Security
-
-When running in daemon mode:
-- **mTLS** provides mutual authentication (server + client certificates)
-- **JWT tokens** provide additional authorization layer
-- All traffic is encrypted over TLS
-- Use strong secrets for JWT signing
-
-**Important**: Obtain proper authorization before scanning networks you do not own or manage. Unauthorized interception of wireless communications may violate laws including the Computer Fraud and Abuse Act (CFAA) and similar regulations.
-
-## License
+[ROADMAP.md](ROADMAP.md) records implemented features and validation boundaries.
+Use DarkProbe for authorized network administration, diagnostics, and security
+testing.
 
 Copyright AfterDark Systems. All rights reserved.
-
-## Contributing
-
-Issues and pull requests are welcome at https://github.com/afterdarksys/darkprobe

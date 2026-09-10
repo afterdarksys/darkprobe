@@ -9,8 +9,11 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -32,9 +35,11 @@ var (
 	outputFile   string
 
 	// Remote daemon
-	daemonAddr  string
-	tlsCertFile string
-	jwtFile     string
+	daemonAddr     string
+	tlsCertFile    string
+	jwtFile        string
+	clientCertFile string
+	clientKeyFile  string
 
 	// Sniff
 	interfaceFlag string
@@ -48,6 +53,8 @@ var (
 	subnetFlag      string
 	concurrencyFlag int
 	portsFlag       string
+	scanTimeout     time.Duration
+	skipDNS         bool
 
 	// cert
 	tlsPort int
@@ -69,22 +76,26 @@ var (
 )
 
 func main() {
-	if err := rootCmd.Execute(); err != nil {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if err := rootCmd.ExecuteContext(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
 }
 
 var rootCmd = &cobra.Command{
-	Use:   "darkprobe",
-	Short: "DarkProbe — network reconnaissance and security testing",
-	Run:   func(cmd *cobra.Command, args []string) { _ = cmd.Help() },
+	Use:          "darkprobe",
+	Short:        "DarkProbe — network reconnaissance and security testing",
+	SilenceUsage: true, SilenceErrors: true,
+	PersistentPreRunE: validateCommandFlags,
+	Run:               func(cmd *cobra.Command, args []string) { _ = cmd.Help() },
 }
 
 // ── Remote client ─────────────────────────────────────────────────────────────
 
 // getRemoteClient dials the daemon with mTLS + JWT. Caller must defer conn.Close().
-func getRemoteClient() (*grpc.ClientConn, pb.DarkProbeServiceClient, context.Context, error) {
+func getRemoteClient(parent context.Context) (*grpc.ClientConn, pb.DarkProbeServiceClient, context.Context, error) {
 	caData, err := os.ReadFile(tlsCertFile)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to read CA cert: %v", err)
@@ -93,7 +104,11 @@ func getRemoteClient() (*grpc.ClientConn, pb.DarkProbeServiceClient, context.Con
 	if !cp.AppendCertsFromPEM(caData) {
 		return nil, nil, nil, fmt.Errorf("failed to append CA certs")
 	}
-	creds := credentials.NewTLS(&tls.Config{RootCAs: cp})
+	cert, err := tls.LoadX509KeyPair(clientCertFile, clientKeyFile)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("load client certificate/key (--client-cert and --client-key): %w", err)
+	}
+	creds := credentials.NewTLS(&tls.Config{RootCAs: cp, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
 	conn, err := grpc.NewClient(daemonAddr, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to create gRPC client: %v", err)
@@ -111,239 +126,56 @@ func getRemoteClient() (*grpc.ClientConn, pb.DarkProbeServiceClient, context.Con
 		conn.Close()
 		return nil, nil, nil, fmt.Errorf("invalid JWT JSON: %v", err)
 	}
+	if strings.TrimSpace(payload.Token) == "" {
+		conn.Close()
+		return nil, nil, nil, fmt.Errorf("JWT token must not be empty")
+	}
 
 	md := metadata.Pairs("authorization", "Bearer "+payload.Token)
-	ctx := metadata.NewOutgoingContext(context.Background(), md)
+	ctx := metadata.NewOutgoingContext(parent, md)
 	return conn, pb.NewDarkProbeServiceClient(conn), ctx, nil
 }
 
 // ── discover ──────────────────────────────────────────────────────────────────
 
-var discoverCmd = &cobra.Command{
-	Use:   "discover",
-	Short: "Actively discover hosts on a subnet via TCP port scanning",
-	Run: func(cmd *cobra.Command, args []string) {
-		if daemonAddr != "" {
-			conn, client, ctx, err := getRemoteClient()
-			if err != nil {
-				log.Fatalf("Remote client error: %v", err)
-			}
-			defer conn.Close()
-			resp, err := client.Discover(ctx, &pb.DiscoverRequest{Subnet: subnetFlag})
-			if err != nil {
-				log.Fatalf("Discover RPC error: %v", err)
-			}
-			for _, h := range resp.Hosts {
-				log.Printf(" - %s (MAC: %s, OS: %s)", h.Ip, h.Mac, h.Os)
-			}
-			return
-		}
-
-		ctx := context.Background()
-		subnet := subnetFlag
-		if subnet == "" {
-			subnet = guessDefaultSubnet()
-			if subnet == "" {
-				log.Fatalf("Could not auto-detect subnet. Use --subnet.")
-			}
-			log.Printf("Auto-detected subnet: %s", subnet)
-		}
-
-		opts := &scanner.DiscoverOptions{
-			Concurrency: concurrencyFlag,
-			Ports:       parsePorts(portsFlag),
-		}
-		hosts, err := scanner.DiscoverNetwork(ctx, subnet, opts)
-		if err != nil {
-			log.Fatalf("Discovery failed: %v", err)
-		}
-		log.Printf("Discovered %d active host(s).", len(hosts))
-		for _, h := range hosts {
-			log.Printf(" - %s  OS:%s  Ports:%v  Hostname:%s", h.IP, h.OS, h.OpenPorts, h.Hostname)
-		}
-
-		writeOutput(hosts)
-		reportActive(ctx, subnet, hosts)
-	},
-}
+var discoverCmd = &cobra.Command{Use: "discover", Short: "Discover hosts and optionally save a versioned snapshot", Args: cobra.NoArgs, RunE: runDiscovery}
 
 // ── sniff ─────────────────────────────────────────────────────────────────────
 
-var sniffCmd = &cobra.Command{
-	Use:   "sniff",
-	Short: "Passively sniff traffic for OS fingerprinting and host discovery",
-	Run: func(cmd *cobra.Command, args []string) {
-		if daemonAddr != "" {
-			conn, client, ctx, err := getRemoteClient()
-			if err != nil {
-				log.Fatalf("Remote client error: %v", err)
-			}
-			defer conn.Close()
-			stream, err := client.Sniff(ctx, &pb.SniffRequest{
-				Interface:   interfaceFlag,
-				Duration:    durationFlag,
-				MonitorMode: monitorFlag,
-				WpaSsid:     wpaSSIDFlag,
-				WpaPsk:      wpaPSKFlag,
-			})
-			if err != nil {
-				log.Fatalf("Sniff RPC error: %v", err)
-			}
-			for {
-				resp, err := stream.Recv()
-				if err != nil {
-					break
-				}
-				log.Printf(" - %s  MAC:%s  OS:%s  L7:%v  Hostnames:%v",
-					resp.Ip, resp.Mac, resp.Os, resp.L7Protocols, resp.Hostnames)
-			}
-			return
-		}
-
-		ctx := context.Background()
-		if interfaceFlag == "" {
-			log.Fatalf("--interface is required")
-		}
-
-		var engine *scanner.StarlarkEngine
-		if pluginDirFlag != "" {
-			var lerr error
-			engine, lerr = scanner.LoadPlugins(pluginDirFlag)
-			if lerr != nil {
-				log.Fatalf("Failed to load Starlark plugins: %v", lerr)
-			}
-		}
-
-		ps := scanner.NewPassiveScanner(engine)
-		if wpaSSIDFlag != "" && wpaPSKFlag != "" {
-			if err := ps.EnableWPA2Decryption(wpaSSIDFlag, wpaPSKFlag); err != nil {
-				log.Fatalf("WPA2 decryption setup failed: %v", err)
-			}
-		}
-
-		dur, err := time.ParseDuration(durationFlag)
-		if err != nil {
-			log.Fatalf("Invalid duration %q: %v", durationFlag, err)
-		}
-
-		hosts, err := ps.SniffNetwork(ctx, interfaceFlag, dur, monitorFlag)
-		if err != nil {
-			log.Fatalf("Sniff failed (need root/CAP_NET_RAW?): %v", err)
-		}
-		log.Printf("Passive scan complete — %d host(s) observed.", len(hosts))
-		for _, h := range hosts {
-			log.Printf(" - %s  MAC:%s  OS:%s  Protocols:%v  Hostnames:%v",
-				h.IP, h.MAC, h.InferredOS, h.L7Protocols, h.Hostnames)
-		}
-
-		writeOutput(hosts)
-		if endpointFlag != "" {
-			token := resolveToken()
-			if token != "" {
-				client := reporter.NewClient(endpointFlag, token)
-				if err := client.ReportPassive(ctx, "iface:"+interfaceFlag, hosts); err != nil {
-					log.Fatalf("Reporting failed: %v", err)
-				}
-				log.Printf("Telemetry reported to DarkAPI.")
-			}
-		}
-	},
-}
+var sniffCmd = &cobra.Command{Use: "sniff", Short: "Capture traffic, diagnostics, neighbors, and routing observations", Args: cobra.NoArgs, RunE: runSniff}
 
 // ── cert ──────────────────────────────────────────────────────────────────────
 
-var tlsCmd = &cobra.Command{
-	Use:   "cert [domain]",
-	Short: "Deep TLS/SSL certificate chain inspection",
-	Args:  cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
-		if daemonAddr != "" {
-			conn, client, ctx, err := getRemoteClient()
-			if err != nil {
-				log.Fatalf("Remote client error: %v", err)
-			}
-			defer conn.Close()
-			resp, err := client.TLSInspect(ctx, &pb.TLSInspectRequest{Domain: args[0], Port: int32(tlsPort)})
-			if err != nil {
-				log.Fatalf("TLSInspect RPC error: %v", err)
-			}
-			log.Printf("TLS inspection result:\n%s", resp.Result)
-			return
-		}
-		if err := scanner.DebugTLS(args[0], tlsPort); err != nil {
-			log.Fatalf("TLS inspection failed: %v", err)
-		}
-	},
-}
+var tlsCmd = &cobra.Command{Use: "cert [domain]", Short: "Inspect TLS certificates and verify their chain", Args: cobra.ExactArgs(1), RunE: runCert}
 
 // ── radius ────────────────────────────────────────────────────────────────────
 
-var radiusCmd = &cobra.Command{
-	Use:   "radius",
-	Short: "Test RADIUS authentication via Access-Request (PAP)",
-	Run: func(cmd *cobra.Command, args []string) {
-		if radiusServer == "" || radiusSecret == "" || radiusUser == "" || radiusPass == "" {
-			log.Fatalf("--server, --secret, --user, and --pass are all required")
-		}
-		if err := scanner.TestRADIUSAuth(context.Background(), radiusServer, radiusSecret, radiusUser, radiusPass); err != nil {
-			log.Fatalf("RADIUS test failed: %v", err)
-		}
-	},
-}
-
-// ── eapol ─────────────────────────────────────────────────────────────────────
-
-var eapolCmd = &cobra.Command{
-	Use:   "eapol",
-	Short: "Inject 802.1X EAPOL-Start frames to test port authentication",
-	Run: func(cmd *cobra.Command, args []string) {
-		if interfaceFlag == "" {
-			log.Fatalf("--interface is required")
-		}
-		if err := scanner.TestEAPOLStart(context.Background(), interfaceFlag); err != nil {
-			log.Fatalf("EAPOL test failed: %v", err)
-		}
-	},
-}
-
-// ── dns-trace ─────────────────────────────────────────────────────────────────
-
-var dnsTraceCmd = &cobra.Command{
-	Use:   "dns-trace [domain]",
-	Short: "Trace recursive DNS resolution from root nameservers",
-	Args:  cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
-		if err := scanner.DNSTrace(args[0]); err != nil {
-			log.Fatalf("DNS trace failed: %v", err)
-		}
-	},
-}
-
-// ── jitter ────────────────────────────────────────────────────────────────────
-
-var jitterCmd = &cobra.Command{
-	Use:   "jitter [target]",
-	Short: "Measure UDP jitter and packet loss to a target",
-	Args:  cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
-		if err := scanner.UDPJitter(args[0], jitterPort, jitterCount, jitterInterval); err != nil {
-			log.Fatalf("Jitter test failed: %v", err)
-		}
-	},
-}
-
-// ── sip ───────────────────────────────────────────────────────────────────────
-
-var sipCmd = &cobra.Command{
-	Use:   "sip [target]",
-	Short: "Send SIP OPTIONS to discover PBX/SBC systems",
-	Args:  cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
-		if err := scanner.TestSIPOptions(args[0], sipPort, sipUDP); err != nil {
-			log.Fatalf("SIP probe failed: %v", err)
-		}
-	},
-}
+var radiusCmd = &cobra.Command{Use: "radius", Short: "Test RADIUS authentication", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+	if radiusServer == "" || radiusSecret == "" || radiusUser == "" || radiusPass == "" {
+		return fmt.Errorf("--server, --secret, --user, and --pass are required")
+	}
+	err := scanner.TestRADIUSAuth(cmd.Context(), radiusServer, radiusSecret, radiusUser, radiusPass)
+	return emitDiagnostic(map[string]any{"server": radiusServer, "accepted": err == nil}, err)
+}}
+var eapolCmd = &cobra.Command{Use: "eapol", Short: "Inject three EAPOL-Start frames", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+	if interfaceFlag == "" {
+		return fmt.Errorf("--interface is required")
+	}
+	err := scanner.TestEAPOLStart(cmd.Context(), interfaceFlag)
+	return emitDiagnostic(map[string]any{"interface": interfaceFlag, "injection_completed": err == nil}, err)
+}}
+var dnsTraceCmd = &cobra.Command{Use: "dns-trace [domain]", Short: "Trace DNS delegation and answers", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	r, err := scanner.DNSTraceContext(cmd.Context(), args[0])
+	return emitDiagnostic(r, err)
+}}
+var jitterCmd = &cobra.Command{Use: "jitter [target]", Short: "Measure round-trip UDP echo timing and loss", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	r, err := scanner.MeasureJitter(cmd.Context(), args[0], jitterPort, jitterCount, jitterInterval)
+	return emitDiagnostic(r, err)
+}}
+var sipCmd = &cobra.Command{Use: "sip [target]", Short: "Inspect a SIP OPTIONS response", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	r, err := scanner.InspectSIP(cmd.Context(), args[0], sipPort, sipUDP)
+	return emitDiagnostic(r, err)
+}}
 
 // ── init ──────────────────────────────────────────────────────────────────────
 
@@ -353,6 +185,8 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&apiKeyFlag, "api-key", "", "DarkAPI key (or set DARKAPI_TOKEN)")
 	rootCmd.PersistentFlags().StringVar(&daemonAddr, "daemon-addr", "", "gRPC daemon address (e.g. localhost:50051)")
 	rootCmd.PersistentFlags().StringVar(&tlsCertFile, "tls", "", "CA cert for mTLS (PEM)")
+	rootCmd.PersistentFlags().StringVar(&clientCertFile, "client-cert", "", "Client certificate for mTLS (PEM)")
+	rootCmd.PersistentFlags().StringVar(&clientKeyFile, "client-key", "", "Client private key for mTLS (PEM)")
 	rootCmd.PersistentFlags().StringVar(&jwtFile, "jwt", "", `JWT token file {"token":"..."}`)
 	rootCmd.PersistentFlags().BoolVar(&jsonOutput, "json", false, "Print results as JSON to stdout")
 	rootCmd.PersistentFlags().StringVar(&outputFile, "output", "", "Write JSON results to file")
@@ -361,6 +195,9 @@ func init() {
 	discoverCmd.Flags().StringVar(&subnetFlag, "subnet", "", "Subnet in CIDR notation (auto-detected if omitted)")
 	discoverCmd.Flags().IntVar(&concurrencyFlag, "concurrency", 100, "Concurrent scan workers")
 	discoverCmd.Flags().StringVar(&portsFlag, "ports", "", "Ports to scan: comma-separated or ranges (e.g. 22,80,443 or 1-1024)")
+
+	discoverCmd.Flags().DurationVar(&scanTimeout, "timeout", 800*time.Millisecond, "Per-connection and reverse DNS timeout")
+	discoverCmd.Flags().BoolVar(&skipDNS, "no-dns", false, "Skip reverse DNS lookups")
 
 	// sniff
 	sniffCmd.Flags().StringVar(&interfaceFlag, "interface", "", "Network interface (e.g. en0)")
@@ -419,68 +256,73 @@ func resolveToken() string {
 	return os.Getenv("DARKAPI_TOKEN")
 }
 
-func parsePorts(s string) []int {
+func parsePorts(s string) ([]int, error) {
 	if s == "" {
-		return nil
+		return nil, nil
 	}
-	var ports []int
+	seen := make(map[int]bool)
 	for _, part := range strings.Split(s, ",") {
-		part = strings.TrimSpace(part)
-		if strings.Contains(part, "-") {
-			bounds := strings.SplitN(part, "-", 2)
-			lo, err1 := strconv.Atoi(bounds[0])
-			hi, err2 := strconv.Atoi(bounds[1])
-			if err1 != nil || err2 != nil || lo > hi || lo < 1 || hi > 65535 {
-				log.Printf("Skipping invalid port range: %s", part)
-				continue
+		bounds := strings.Split(strings.TrimSpace(part), "-")
+		if len(bounds) > 2 {
+			return nil, fmt.Errorf("invalid port range %q", part)
+		}
+		lo, err := strconv.Atoi(strings.TrimSpace(bounds[0]))
+		if err != nil || lo < 1 || lo > 65535 {
+			return nil, fmt.Errorf("invalid port %q", part)
+		}
+		hi := lo
+		if len(bounds) == 2 {
+			hi, err = strconv.Atoi(strings.TrimSpace(bounds[1]))
+			if err != nil || hi < lo || hi > 65535 {
+				return nil, fmt.Errorf("invalid port range %q", part)
 			}
-			for p := lo; p <= hi; p++ {
-				ports = append(ports, p)
-			}
-		} else {
-			p, err := strconv.Atoi(part)
-			if err != nil || p < 1 || p > 65535 {
-				log.Printf("Skipping invalid port: %s", part)
-				continue
-			}
-			ports = append(ports, p)
+		}
+		for p := lo; p <= hi; p++ {
+			seen[p] = true
 		}
 	}
-	return ports
+	ports := make([]int, 0, len(seen))
+	for p := range seen {
+		ports = append(ports, p)
+	}
+	sort.Ints(ports)
+	return ports, nil
 }
 
-func writeOutput(v any) {
+func writeOutput(v any) error {
 	if !jsonOutput && outputFile == "" {
-		return
+		return nil
 	}
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		log.Printf("JSON marshal error: %v", err)
-		return
+		return fmt.Errorf("encode JSON: %w", err)
 	}
 	if outputFile != "" {
-		if err := os.WriteFile(outputFile, b, 0644); err != nil {
-			log.Printf("Failed to write %s: %v", outputFile, err)
-			return
+		if err := scanner.WriteJSONFile(outputFile, v); err != nil {
+			return fmt.Errorf("write %s: %w", outputFile, err)
 		}
 		log.Printf("Results written to %s", outputFile)
 	}
 	if jsonOutput {
-		fmt.Println(string(b))
+		if _, err := fmt.Println(string(b)); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-func reportActive(ctx context.Context, subnet string, hosts []scanner.Host) {
+func reportActive(ctx context.Context, subnet string, hosts []scanner.Host) error {
 	if endpointFlag == "" {
-		return
+		return nil
 	}
 	token := resolveToken()
 	if token == "" {
-		return
+		return nil
 	}
 	client := reporter.NewClient(endpointFlag, token)
 	if err := client.Report(ctx, subnet, hosts); err != nil {
-		log.Fatalf("Reporting failed: %v", err)
+		return fmt.Errorf("reporting failed: %w", err)
 	}
 	log.Printf("Telemetry reported to DarkAPI.")
+	return nil
 }

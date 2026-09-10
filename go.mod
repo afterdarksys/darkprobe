@@ -3,6 +3,7 @@ module github.com/straticus1/ads-darkapi-io/darkprobe
 go 1.25.0
 
 require (
+ github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/google/gopacket v1.1.19
 	github.com/miekg/dns v1.1.72
 	github.com/pschlump/aesccm v0.0.0-20160925022350-c5df73b5834e
@@ -15,7 +16,6 @@ require (
 )
 
 require (
-	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/pschlump/godebug v1.0.7 // indirect
 	github.com/spf13/pflag v1.0.5 // indirect

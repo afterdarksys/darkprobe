@@ -1,20 +1,13 @@
-  What DarkProbe CANNOT do:
-  - ❌ Decrypt WPA2-PSK encrypted data frames (requires passphrase +
-  handshake + decryption logic)
-  - ❌ Decrypt WPA2-Enterprise traffic (per-session keys from RADIUS/EAP)
-  - ❌ Decrypt WPA3-SAE traffic (Simultaneous Authentication of Equals)
-  - ❌ Extract WPA-Enterprise credentials (would need RADIUS MitM)
-  - ❌ Put wireless interfaces into monitor mode programmatically
+Roadmap implementation is tracked in ROADMAP.md.
 
-  Current Wireless Capabilities:
-  The tool can passively observe:
-  1. Unencrypted 802.11 management/control frames
-  2. EAPOL authentication exchanges (handshakes)
-  3. Post-authentication unencrypted traffic (if any)
-
-  Would you like me to add WPA2 decryption support? This would require:
-  - Capturing the 4-way handshake
-  - Accepting a PSK/passphrase
-  - Implementing PBKDF2 + AES-CCMP decryption
-  - Monitor mode interface management
-
+Protocol boundaries requiring further real-network validation:
+- WPA2-PSK support is experimental: nonce-derived candidate keys, no handshake MIC
+  validation or replay protection, incomplete QoS/WDS handling. Malformed-frame
+  guards/fuzz tests do not establish correct decryption of every wireless mode.
+- WPA2-Enterprise and WPA3-SAE decryption are not implemented.
+- BGP analysis reports complete messages inside individual TCP segments, not a
+  reassembled BGP session or authoritative routing table.
+- TLS replay sees only visible records, ClientHello SNI, and plaintext alerts;
+  encrypted TLS 1.3 alerts and fragmented ClientHellos need additional machinery.
+- Hardware-dependent monitor mode and live CDP/LLDP/routing capture should be
+  validated on the intended deployment interface.

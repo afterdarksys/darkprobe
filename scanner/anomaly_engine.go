@@ -42,7 +42,7 @@ func IsDGA(domain string) (bool, float64) {
 	if len(domain) < 8 {
 		return false, 0
 	}
-	
+
 	entropy := CalculateShannonEntropy(domain)
 	if entropy > 3.9 {
 		return true, entropy

@@ -14,6 +14,9 @@ import (
 
 // TestEAPOLStart injects an 802.1X EAPOL-Start packet to trigger switch authentication
 func TestEAPOLStart(ctx context.Context, iface string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	log.Printf("Initializing EAPOL tester on %s...", iface)
 
 	handle, err := pcap.OpenLive(iface, 1600, false, pcap.BlockForever)
@@ -44,19 +47,26 @@ func TestEAPOLStart(ctx context.Context, iface string) error {
 
 	buffer := gopacket.NewSerializeBuffer()
 	options := gopacket.SerializeOptions{FixLengths: true}
-	
+
 	if err := gopacket.SerializeLayers(buffer, options, eth, gopacket.Payload(eapolData)); err != nil {
 		return fmt.Errorf("failed to serialize EAPOL: %v", err)
 	}
 
 	packetBytes := buffer.Bytes()
 	log.Printf("Injecting EAPOL-Start frame from %s to PAE Multi-cast %s...", srcMAC.String(), dstMAC.String())
-	
+
 	for i := 0; i < 3; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := handle.WritePacketData(packetBytes); err != nil {
 			return fmt.Errorf("failed to inject packet: %v", err)
 		}
-		time.Sleep(500 * time.Millisecond)
+		if i < 2 {
+			if err := waitContext(ctx, 500*time.Millisecond); err != nil {
+				return err
+			}
+		}
 	}
 
 	log.Printf("[+] Successfully injected 3 EAPOL-Start frames. Monitor switch ports for state changes!")

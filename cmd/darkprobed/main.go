@@ -1,154 +1,286 @@
 package main
 
 import (
-    "context"
-    "crypto/tls"
-    "crypto/x509"
-    "flag"
-    "fmt"
-    "io/ioutil"
-    "log"
-    "net"
-    "os"
-    "os/signal"
-    "syscall"
-    "time"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io/ioutil"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
 
-    "github.com/golang-jwt/jwt/v5"
-    "github.com/straticus1/ads-darkapi-io/darkprobe/scanner"
-    pb "github.com/straticus1/ads-darkapi-io/darkprobe/proto"
-    "google.golang.org/grpc"
-    "google.golang.org/grpc/credentials"
-    "google.golang.org/grpc/metadata"
+	"github.com/golang-jwt/jwt/v5"
+	pb "github.com/straticus1/ads-darkapi-io/darkprobe/proto"
+	"github.com/straticus1/ads-darkapi-io/darkprobe/scanner"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
-// jwtInterceptor validates JWT token from metadata.
+func authenticate(ctx context.Context, secret string) error {
+	md, _ := metadata.FromIncomingContext(ctx)
+	vals := md.Get("authorization")
+	if secret == "" || len(vals) != 1 || !strings.HasPrefix(vals[0], "Bearer ") {
+		return status.Error(codes.Unauthenticated, "missing or invalid authorization token")
+	}
+	token, err := jwt.Parse(strings.TrimPrefix(vals[0], "Bearer "), func(t *jwt.Token) (interface{}, error) {
+		return []byte(secret), nil
+	}, jwt.WithValidMethods([]string{"HS256", "HS384", "HS512"}))
+	if err != nil || !token.Valid {
+		return status.Error(codes.Unauthenticated, "invalid JWT token")
+	}
+	return nil
+}
+
 func jwtInterceptor(secret string) grpc.UnaryServerInterceptor {
-    return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-        md, ok := metadata.FromIncomingContext(ctx)
-        if !ok {
-            return nil, fmt.Errorf("missing metadata")
-        }
-        vals := md["authorization"]
-        if len(vals) == 0 {
-            return nil, fmt.Errorf("missing authorization token")
-        }
-        tokenStr := vals[0]
-        if len(tokenStr) > 7 && tokenStr[:7] == "Bearer " {
-            tokenStr = tokenStr[7:]
-        }
-        token, err := jwt.Parse(tokenStr, func(t *jwt.Token) (interface{}, error) {
-            if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-                return nil, fmt.Errorf("unexpected signing method")
-            }
-            return []byte(secret), nil
-        })
-        if err != nil || !token.Valid {
-            return nil, fmt.Errorf("invalid JWT token: %v", err)
-        }
-        return handler(ctx, req)
-    }
+	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+		if err := authenticate(ctx, secret); err != nil {
+			return nil, err
+		}
+		return handler(ctx, req)
+	}
+}
+
+func jwtStreamInterceptor(secret string) grpc.StreamServerInterceptor {
+	return func(srv interface{}, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if err := authenticate(stream.Context(), secret); err != nil {
+			return err
+		}
+		return handler(srv, stream)
+	}
 }
 
 // server implements DarkProbeService.
 type server struct {
-    pb.UnimplementedDarkProbeServiceServer
+	pb.UnimplementedDarkProbeServiceServer
+	captureFn func(context.Context, *pb.SniffRequest) (scanner.Snapshot, error)
 }
 
 func (s *server) Discover(ctx context.Context, req *pb.DiscoverRequest) (*pb.DiscoverResponse, error) {
-    hosts, err := scanner.DiscoverNetwork(ctx, req.Subnet, nil)
-    if err != nil {
-        return nil, err
-    }
-    resp := &pb.DiscoverResponse{}
-    for _, h := range hosts {
-        resp.Hosts = append(resp.Hosts, &pb.HostInfo{Ip: h.IP, Mac: h.MAC, Os: h.OS})
-    }
-    return resp, nil
+	opts := &scanner.DiscoverOptions{Concurrency: int(req.Concurrency), Timeout: time.Duration(req.TimeoutNs), SkipDNS: req.SkipDns}
+	for _, p := range req.Ports {
+		opts.Ports = append(opts.Ports, int(p))
+	}
+	for _, p := range req.TlsPorts {
+		opts.TLSPorts = append(opts.TLSPorts, int(p))
+	}
+	vantage := req.Vantage
+	if vantage == "" {
+		vantage, _ = os.Hostname()
+	}
+	snapshot, err := scanner.TakeSnapshot(ctx, req.Subnet, vantage, opts)
+	if err != nil {
+		return nil, rpcError(err)
+	}
+	hosts := snapshot.Hosts
+
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	resp := &pb.DiscoverResponse{SnapshotJson: string(data)}
+	for _, h := range hosts {
+		info := &pb.HostInfo{Ip: h.IP, Mac: h.MAC, Os: h.OS, Hostname: h.Hostname}
+		for _, port := range h.OpenPorts {
+			info.OpenPorts = append(info.OpenPorts, strconv.Itoa(port))
+		}
+		resp.Hosts = append(resp.Hosts, info)
+	}
+	return resp, nil
 }
 
 func (s *server) Sniff(req *pb.SniffRequest, stream pb.DarkProbeService_SniffServer) error {
-    ps := scanner.NewPassiveScanner(nil)
-    if req.WpaSsid != "" && req.WpaPsk != "" {
-        if err := ps.EnableWPA2Decryption(req.WpaSsid, req.WpaPsk); err != nil {
-            return err
-        }
-    }
-    dur, err := time.ParseDuration(req.Duration)
-    if err != nil {
-        return err
-    }
-    hosts, err := ps.SniffNetwork(context.Background(), req.Interface, dur, req.MonitorMode)
-    if err != nil {
-        return err
-    }
-    for _, h := range hosts {
-        resp := &pb.SniffResponse{Ip: h.IP, Mac: h.MAC, Os: h.InferredOS, L7Protocols: h.L7Protocols, Hostnames: h.Hostnames}
-        if err := stream.Send(resp); err != nil {
-            return err
-        }
-    }
-    return nil
+	snapshot, err := s.captureSnapshot(stream.Context(), req)
+	if err != nil {
+		return rpcError(err)
+	}
+	hosts := snapshot.Capture.Hosts
+
+	for _, h := range hosts {
+		resp := &pb.SniffResponse{Ip: h.IP, Mac: h.MAC, Os: h.InferredOS, L7Protocols: h.L7Protocols, Hostnames: h.Hostnames}
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *server) TLSInspect(ctx context.Context, req *pb.TLSInspectRequest) (*pb.TLSInspectResponse, error) {
-    if err := scanner.DebugTLS(req.Domain, int(req.Port)); err != nil {
-        return nil, fmt.Errorf("TLS inspection failed: %v", err)
-    }
-    return &pb.TLSInspectResponse{Result: fmt.Sprintf("TLS inspection of %s:%d complete (details in daemon log)", req.Domain, req.Port)}, nil
+	result, err := scanner.InspectTLS(ctx, req.Domain, int(req.Port))
+	if err != nil {
+		return nil, rpcError(err)
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	return &pb.TLSInspectResponse{Result: string(data)}, nil
+}
+
+func rpcError(err error) error {
+	if err == context.Canceled || err == context.DeadlineExceeded {
+		return status.FromContextError(err).Err()
+	}
+	return status.Error(codes.InvalidArgument, err.Error())
+}
+
+func (s *server) captureSnapshot(ctx context.Context, req *pb.SniffRequest) (scanner.Snapshot, error) {
+	if s.captureFn != nil {
+		return s.captureFn(ctx, req)
+	}
+	return capture(ctx, req)
+}
+
+func capture(ctx context.Context, req *pb.SniffRequest) (scanner.Snapshot, error) {
+	dur, err := time.ParseDuration(req.Duration)
+	if err != nil {
+		return scanner.Snapshot{}, err
+	}
+	ps := scanner.NewPassiveScanner(nil)
+	if (req.WpaSsid == "") != (req.WpaPsk == "") {
+		return scanner.Snapshot{}, fmt.Errorf("both WPA SSID and passphrase are required")
+	}
+	if req.WpaSsid != "" {
+		if err := ps.EnableWPA2Decryption(req.WpaSsid, req.WpaPsk); err != nil {
+			return scanner.Snapshot{}, err
+		}
+	}
+	vantage, _ := os.Hostname()
+	return ps.CaptureSnapshot(ctx, req.Interface, vantage, dur, req.MonitorMode)
+}
+func (s *server) Capture(ctx context.Context, req *pb.SniffRequest) (*pb.CaptureResponse, error) {
+	snapshot, err := s.captureSnapshot(ctx, req)
+	if err != nil {
+		return nil, rpcError(err)
+	}
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	return &pb.CaptureResponse{SnapshotJson: string(data)}, nil
+}
+func (s *server) topologyCapture(ctx context.Context, iface, duration string) (*scanner.CaptureReport, error) {
+	if duration == "" {
+		duration = "30s"
+	}
+	snapshot, err := s.captureSnapshot(ctx, &pb.SniffRequest{Interface: iface, Duration: duration})
+	if err != nil {
+		return nil, rpcError(err)
+	}
+	return snapshot.Capture, nil
+}
+func (s *server) GetNeighbors(ctx context.Context, req *pb.GetNeighborsRequest) (*pb.GetNeighborsResponse, error) {
+	r, err := s.topologyCapture(ctx, req.Interface, req.Duration)
+	if err != nil {
+		return nil, err
+	}
+	out := &pb.GetNeighborsResponse{}
+	for _, n := range r.Neighbors {
+		protocol := pb.NeighborInfo_CDP
+		if n.Protocol == "LLDP" {
+			protocol = pb.NeighborInfo_LLDP
+		}
+		out.Neighbors = append(out.Neighbors, &pb.NeighborInfo{ChassisId: n.ChassisID, PortId: n.PortID, SystemName: n.SystemName, ManagementIp: n.ManagementIP, Capabilities: n.Capabilities, Protocol: protocol})
+	}
+	return out, nil
+}
+func (s *server) GetRIPInfo(ctx context.Context, req *pb.GetRIPInfoRequest) (*pb.GetRIPInfoResponse, error) {
+	r, err := s.topologyCapture(ctx, req.Interface, req.Duration)
+	if err != nil {
+		return nil, err
+	}
+	out := &pb.GetRIPInfoResponse{}
+	for _, v := range r.RIP {
+		out.RipInfos = append(out.RipInfos, &pb.RIPInfo{Source: v.Source, Destination: v.Destination, Metric: v.Metric})
+	}
+	return out, nil
+}
+func (s *server) GetBGPInfo(ctx context.Context, req *pb.GetBGPInfoRequest) (*pb.GetBGPInfoResponse, error) {
+	r, err := s.topologyCapture(ctx, req.Interface, req.Duration)
+	if err != nil {
+		return nil, err
+	}
+	out := &pb.GetBGPInfoResponse{}
+	for _, v := range r.BGP {
+		out.BgpInfos = append(out.BgpInfos, &pb.BGPInfo{Asn: v.Asn, NeighborIp: v.NeighborIp, Nlri: v.Nlri})
+	}
+	return out, nil
+}
+func (s *server) GetOSPFInfo(ctx context.Context, req *pb.GetOSPFInfoRequest) (*pb.GetOSPFInfoResponse, error) {
+	r, err := s.topologyCapture(ctx, req.Interface, req.Duration)
+	if err != nil {
+		return nil, err
+	}
+	out := &pb.GetOSPFInfoResponse{}
+	for _, v := range r.OSPF {
+		out.OspfInfos = append(out.OspfInfos, &pb.OSPFInfo{RouterId: v.RouterId, AreaId: v.AreaId, LsaType: v.LsaType})
+	}
+	return out, nil
 }
 
 func main() {
-    // Flags for daemon mode.
-    listenAddr := flag.String("listen", "localhost:50051", "gRPC listen address")
-    certFile := flag.String("cert", "", "Server TLS certificate (PEM)")
-    keyFile := flag.String("key", "", "Server TLS private key (PEM)")
-    caFile := flag.String("ca", "", "CA certificate for client verification (PEM)")
-    jwtSecret := flag.String("jwt-secret", "", "Shared secret for JWT validation")
-    flag.Parse()
+	// Flags for daemon mode.
+	listenAddr := flag.String("listen", "localhost:50051", "gRPC listen address")
+	certFile := flag.String("cert", "", "Server TLS certificate (PEM)")
+	keyFile := flag.String("key", "", "Server TLS private key (PEM)")
+	caFile := flag.String("ca", "", "CA certificate for client verification (PEM)")
+	jwtSecret := flag.String("jwt-secret", "", "Shared secret for JWT validation")
+	flag.Parse()
 
-    if *certFile == "" || *keyFile == "" || *caFile == "" || *jwtSecret == "" {
-        log.Fatalf("All TLS and JWT parameters must be provided")
-    }
+	if *certFile == "" || *keyFile == "" || *caFile == "" || *jwtSecret == "" {
+		log.Fatalf("All TLS and JWT parameters must be provided")
+	}
 
-    // Load server cert.
-    cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
-    if err != nil {
-        log.Fatalf("failed to load server key pair: %v", err)
-    }
-    // Load CA pool.
-    caData, err := ioutil.ReadFile(*caFile)
-    if err != nil {
-        log.Fatalf("failed to read CA file: %v", err)
-    }
-    caPool := x509.NewCertPool()
-    if !caPool.AppendCertsFromPEM(caData) {
-        log.Fatalf("failed to append CA certs")
-    }
-    tlsCreds := credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: caPool})
+	// Load server cert.
+	cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
+	if err != nil {
+		log.Fatalf("failed to load server key pair: %v", err)
+	}
+	// Load CA pool.
+	caData, err := ioutil.ReadFile(*caFile)
+	if err != nil {
+		log.Fatalf("failed to read CA file: %v", err)
+	}
+	caPool := x509.NewCertPool()
+	if !caPool.AppendCertsFromPEM(caData) {
+		log.Fatalf("failed to append CA certs")
+	}
+	tlsCreds := credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: caPool})
 
-    opts := []grpc.ServerOption{grpc.Creds(tlsCreds), grpc.UnaryInterceptor(jwtInterceptor(*jwtSecret))}
-    grpcServer := grpc.NewServer(opts...)
-    pb.RegisterDarkProbeServiceServer(grpcServer, &server{})
+	opts := []grpc.ServerOption{grpc.Creds(tlsCreds), grpc.UnaryInterceptor(jwtInterceptor(*jwtSecret)), grpc.StreamInterceptor(jwtStreamInterceptor(*jwtSecret))}
+	grpcServer := grpc.NewServer(opts...)
+	pb.RegisterDarkProbeServiceServer(grpcServer, &server{})
 
-    lis, err := net.Listen("tcp", *listenAddr)
-    if err != nil {
-        log.Fatalf("failed to listen: %v", err)
-    }
-    log.Printf("Daemon listening on %s", *listenAddr)
+	lis, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		log.Fatalf("failed to listen: %v", err)
+	}
+	log.Printf("Daemon listening on %s", *listenAddr)
 
-    // Set up signal handling for graceful shutdown
-    sigs := make(chan os.Signal, 1)
-    signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	// Set up signal handling for graceful shutdown
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 
-    go func() {
-        s := <-sigs
-        log.Printf("Received signal %v. Shutting down gRPC server.", s)
-        grpcServer.GracefulStop() // Gracefully stop the gRPC server
-    }()
+	go func() {
+		s := <-sigs
+		log.Printf("Received signal %v. Shutting down gRPC server.", s)
+		timer := time.AfterFunc(5*time.Second, grpcServer.Stop)
+		grpcServer.GracefulStop()
+		timer.Stop()
+	}()
 
-    if err := grpcServer.Serve(lis); err != nil {
-        log.Fatalf("gRPC server failed: %v", err)
-    }
-    log.Println("gRPC server stopped.")
+	if err := grpcServer.Serve(lis); err != nil {
+		log.Fatalf("gRPC server failed: %v", err)
+	}
+	log.Println("gRPC server stopped.")
 }

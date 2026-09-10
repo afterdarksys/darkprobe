@@ -12,6 +12,7 @@ service DarkProbeService {
   rpc Sniff (SniffRequest) returns (stream SniffResponse);
   // TLS inspection of a domain
   rpc TLSInspect (TLSInspectRequest) returns (TLSInspectResponse);
+  rpc Capture (SniffRequest) returns (CaptureResponse);
   // Get CDP/LLDP neighbors
   rpc GetNeighbors (GetNeighborsRequest) returns (GetNeighborsResponse);
   // Routing protocol RPCs
@@ -22,6 +23,12 @@ service DarkProbeService {
 
 message DiscoverRequest {
   string subnet = 1; // CIDR subnet to scan
+  int32 concurrency = 2;
+  repeated int32 ports = 3;
+  int64 timeout_ns = 4;
+  bool skip_dns = 5;
+  string vantage = 6;
+  repeated int32 tls_ports = 7;
 }
 
 message HostInfo {
@@ -34,6 +41,7 @@ message HostInfo {
 
 message DiscoverResponse {
   repeated HostInfo hosts = 1;
+  string snapshot_json = 2;
 }
 
 message SniffRequest {
@@ -43,6 +51,8 @@ message SniffRequest {
   string wpa_ssid = 4;
   string wpa_psk = 5;
 }
+
+message CaptureResponse { string snapshot_json = 1; }
 
 message SniffResponse {
   string ip = 1;
@@ -74,6 +84,7 @@ message NeighborInfo {
 
 message GetNeighborsRequest {
   string interface = 1;
+  string duration = 2;
 }
 
 message GetNeighborsResponse {
@@ -98,11 +109,11 @@ message OSPFInfo {
   string lsa_type = 3;
 }
 
-message GetRIPInfoRequest {}
+message GetRIPInfoRequest { string interface = 1; string duration = 2; }
 message GetRIPInfoResponse { repeated RIPInfo rip_infos = 1; }
 
-message GetBGPInfoRequest {}
+message GetBGPInfoRequest { string interface = 1; string duration = 2; }
 message GetBGPInfoResponse { repeated BGPInfo bgp_infos = 1; }
 
-message GetOSPFInfoRequest {}
+message GetOSPFInfoRequest { string interface = 1; string duration = 2; }
 message GetOSPFInfoResponse { repeated OSPFInfo ospf_infos = 1; }

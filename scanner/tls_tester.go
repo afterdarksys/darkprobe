@@ -1,76 +1,87 @@
 package scanner
 
 import (
+	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"fmt"
-	"log"
 	"net"
+	"strconv"
 	"time"
 )
 
-// DebugTLS connects to a remote server and performs a deep inspection of its SSL/TLS certificates.
-func DebugTLS(domain string, port int) error {
-	addr := fmt.Sprintf("%s:%d", domain, port)
-	log.Printf("Starting Deep TLS/SSL Inspection against %s...", addr)
+type CertificateInfo struct {
+	Subject   string    `json:"subject"`
+	Issuer    string    `json:"issuer"`
+	DNSNames  []string  `json:"dns_names"`
+	NotBefore time.Time `json:"not_before"`
+	NotAfter  time.Time `json:"not_after"`
+	SHA256    string    `json:"sha256"`
+}
 
-	conf := &tls.Config{
-		InsecureSkipVerify: true, // we want to securely inspect even invalid/expired certs
+type TLSResult struct {
+	Domain            string            `json:"domain"`
+	IP                string            `json:"ip"`
+	Port              int               `json:"port"`
+	ObservedAt        time.Time         `json:"observed_at"`
+	Version           string            `json:"version"`
+	Cipher            string            `json:"cipher"`
+	Error             string            `json:"error,omitempty"`
+	Verified          bool              `json:"verified"`
+	VerificationError string            `json:"verification_error,omitempty"`
+	Certificates      []CertificateInfo `json:"certificates"`
+}
+
+func InspectTLS(ctx context.Context, domain string, port int) (TLSResult, error) {
+	return InspectTLSAddress(ctx, domain, domain, port)
+}
+
+func InspectTLSAddress(ctx context.Context, address, domain string, port int) (TLSResult, error) {
+	result := TLSResult{Domain: domain, IP: address, Port: port, ObservedAt: time.Now().UTC(), Certificates: []CertificateInfo{}}
+	if domain == "" || port < 1 || port > 65535 {
+		return result, fmt.Errorf("domain and port 1-65535 are required")
 	}
-
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	conn, err := tls.DialWithDialer(dialer, "tcp", addr, conf)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(address, strconv.Itoa(port)))
 	if err != nil {
-		return fmt.Errorf("TLS Dial failed (target might not support TLS on this port): %v", err)
+		return result, err
 	}
-	defer conn.Close()
-
+	defer raw.Close()
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	defer stop()
+	// Inspection intentionally receives untrusted chains; verification below is explicit.
+	conn := tls.Client(raw, &tls.Config{ServerName: domain, InsecureSkipVerify: true, MinVersion: tls.VersionTLS10})
+	if err = conn.HandshakeContext(ctx); err != nil {
+		return result, fmt.Errorf("TLS handshake: %w", err)
+	}
 	state := conn.ConnectionState()
-	
-	tlsVersion := "Unknown"
-	switch state.Version {
-	case tls.VersionTLS10:
-		tlsVersion = "TLS 1.0 (DEPRECATED)"
-	case tls.VersionTLS11:
-		tlsVersion = "TLS 1.1 (DEPRECATED)"
-	case tls.VersionTLS12:
-		tlsVersion = "TLS 1.2"
-	case tls.VersionTLS13:
-		tlsVersion = "TLS 1.3"
-	}
-
-	log.Printf("[+] Connection Established: %s (CipherSuite: %s)", tlsVersion, tls.CipherSuiteName(state.CipherSuite))
-
+	result.Version = tls.VersionName(state.Version)
+	result.Cipher = tls.CipherSuiteName(state.CipherSuite)
+	result.IP, _, _ = net.SplitHostPort(raw.RemoteAddr().String())
 	if len(state.PeerCertificates) == 0 {
-		return fmt.Errorf("no peer certificates provided by server")
+		return result, fmt.Errorf("peer sent no certificates")
 	}
-
-	for i, cert := range state.PeerCertificates {
-		log.Printf("====================[ Certificate %d Depth ]====================", i)
-		log.Printf("  Subject:   %s", cert.Subject.String())
-		log.Printf("  Issuer:    %s", cert.Issuer.String())
-		
-		daysUntil := int(time.Until(cert.NotAfter).Hours() / 24)
-		log.Printf("  Expires:   %s (in %d days)", cert.NotAfter.Format(time.RFC1123), daysUntil)
-		
-		isValid := time.Now().After(cert.NotBefore) && time.Now().Before(cert.NotAfter)
-		if isValid {
-			log.Printf("  Status:    [VALID] Date is within bounds")
-		} else {
-			log.Printf("  Status:    [INVALID] Certificate is expired or not yet valid!")
-		}
-		
-		log.Printf("  Algorithm: %s", cert.SignatureAlgorithm.String())
-		if len(cert.DNSNames) > 0 {
-			log.Printf("  SANs:      %v", cert.DNSNames)
+	intermediates := x509.NewCertPool()
+	for i, c := range state.PeerCertificates {
+		fingerprint := sha256.Sum256(c.Raw)
+		result.Certificates = append(result.Certificates, CertificateInfo{Subject: c.Subject.String(), Issuer: c.Issuer.String(), DNSNames: append([]string{}, c.DNSNames...), NotBefore: c.NotBefore, NotAfter: c.NotAfter, SHA256: hex.EncodeToString(fingerprint[:])})
+		if i > 0 {
+			intermediates.AddCert(c)
 		}
 	}
-
-	log.Printf("=======================[ Verification ]=======================")
-	if err := state.PeerCertificates[0].VerifyHostname(domain); err != nil {
-		log.Printf("[-] Hostname Validation FAIL: %v", err)
-	} else {
-		log.Printf("[+] Hostname Validation PASS: Subject Alternative Names match '%s'", domain)
+	_, err = state.PeerCertificates[0].Verify(x509.VerifyOptions{DNSName: domain, Intermediates: intermediates})
+	result.Verified = err == nil
+	if err != nil {
+		result.VerificationError = err.Error()
 	}
+	return result, nil
+}
 
-	return nil
+// DebugTLS is retained for Go callers; the CLI uses structured InspectTLS results.
+func DebugTLS(domain string, port int) error {
+	_, err := InspectTLS(context.Background(), domain, port)
+	return err
 }

@@ -1,10 +1,10 @@
 package scanner
 
 import (
+	"bytes"
+	"context"
 	"fmt"
-	"log"
 	"math"
-	"math/rand"
 	"net"
 	"strconv"
 	"strings"
@@ -13,188 +13,246 @@ import (
 	"github.com/miekg/dns"
 )
 
-// DNSTrace recursively resolves a domain starting from the root servers.
-func DNSTrace(domain string) error {
-	domain = dns.Fqdn(domain)
-	log.Printf("Starting DNS trace for: %s", domain)
-
-	roots := []string{
-		"198.41.0.4", "199.9.14.201", "192.33.4.12", "199.7.91.13",
-		"192.203.230.10", "192.5.5.241", "192.112.36.4", "198.97.190.53",
-		"192.36.148.17", "192.58.128.30", "193.0.14.129", "199.7.83.42",
-		"202.12.27.33",
-	}
-	return traceIteration(domain, roots, 1)
+type DNSHop struct {
+	Server       string   `json:"server"`
+	Question     string   `json:"question"`
+	RTTMS        float64  `json:"rtt_ms"`
+	ResponseCode string   `json:"response_code"`
+	Answers      []string `json:"answers"`
+	Delegations  []string `json:"delegations"`
+	Error        string   `json:"error,omitempty"`
+}
+type DNSResult struct {
+	Domain             string   `json:"domain"`
+	Hops               []DNSHop `json:"hops"`
+	UsedSystemResolver bool     `json:"used_system_resolver"`
 }
 
-func traceIteration(domain string, servers []string, depth int) error {
-	if len(servers) == 0 {
-		return fmt.Errorf("no nameservers left to query")
+var rootNameservers = []string{"198.41.0.4:53", "199.9.14.201:53", "192.33.4.12:53", "199.7.91.13:53"}
+
+func DNSTraceContext(ctx context.Context, domain string) (DNSResult, error) {
+	return traceDNS(ctx, domain, rootNameservers)
+}
+func DNSTrace(domain string) error {
+	_, err := DNSTraceContext(context.Background(), domain)
+	return err
+}
+
+func traceDNS(ctx context.Context, domain string, roots []string) (DNSResult, error) {
+	result := DNSResult{Domain: dns.Fqdn(domain), Hops: []DNSHop{}}
+	if _, ok := dns.IsDomainName(result.Domain); !ok || domain == "" {
+		return result, fmt.Errorf("invalid DNS name")
 	}
-	if depth > 10 {
-		return fmt.Errorf("exceeded maximum recursion depth")
-	}
-
-	targetServer := servers[rand.Intn(len(servers))]
-	msg := new(dns.Msg)
-	msg.SetQuestion(domain, dns.TypeA)
-	msg.RecursionDesired = false
-
-	client := &dns.Client{Timeout: 2 * time.Second}
-	start := time.Now()
-	resp, _, err := client.Exchange(msg, targetServer+":53")
-	rtt := time.Since(start)
-	if err != nil {
-		return fmt.Errorf("query to %s failed: %v", targetServer, err)
-	}
-
-	indent := strings.Repeat("  ", depth)
-
-	if len(resp.Answer) > 0 {
-		log.Printf("%s-> Answer from %s (%v):", indent, targetServer, rtt)
-		for _, a := range resp.Answer {
-			log.Printf("%s   %s", indent, a.String())
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	servers := append([]string(nil), roots...)
+	question := result.Domain
+	for depth := 0; depth < 12; depth++ {
+		if err := ctx.Err(); err != nil {
+			return result, err
 		}
-		return nil
-	}
-
-	if len(resp.Ns) > 0 {
-		log.Printf("%s-> Delegation from %s (%v) to:", indent, targetServer, rtt)
-		glue := make(map[string]string)
-		for _, ext := range resp.Extra {
-			if a, ok := ext.(*dns.A); ok {
-				glue[a.Header().Name] = a.A.String()
+		var response *dns.Msg
+		var lastErr error
+		for _, address := range servers {
+			query := new(dns.Msg)
+			query.SetQuestion(question, dns.TypeA)
+			query.RecursionDesired = false
+			client := &dns.Client{Timeout: 2 * time.Second}
+			r, rtt, err := client.ExchangeContext(ctx, query, address)
+			if err == nil && r.Truncated {
+				client.Net = "tcp"
+				r, rtt, err = client.ExchangeContext(ctx, query, address)
+			}
+			hop := DNSHop{Server: address, Question: question, RTTMS: msec(rtt), Answers: []string{}, Delegations: []string{}}
+			if err != nil {
+				hop.Error = err.Error()
+				result.Hops = append(result.Hops, hop)
+				lastErr = err
+				continue
+			}
+			hop.ResponseCode = dns.RcodeToString[r.Rcode]
+			for _, a := range r.Answer {
+				hop.Answers = append(hop.Answers, a.String())
+			}
+			for _, n := range r.Ns {
+				hop.Delegations = append(hop.Delegations, n.String())
+			}
+			result.Hops = append(result.Hops, hop)
+			if r.Rcode == dns.RcodeServerFailure || r.Rcode == dns.RcodeRefused {
+				lastErr = fmt.Errorf("DNS %s from %s", hop.ResponseCode, address)
+				continue
+			}
+			response = r
+			break
+		}
+		if response == nil {
+			if lastErr == nil {
+				lastErr = fmt.Errorf("no usable nameservers")
+			}
+			return result, lastErr
+		}
+		if response.Rcode != dns.RcodeSuccess {
+			return result, fmt.Errorf("DNS response: %s", dns.RcodeToString[response.Rcode])
+		}
+		alias := ""
+		for _, a := range response.Answer {
+			if _, ok := a.(*dns.A); ok {
+				return result, nil
+			}
+			if c, ok := a.(*dns.CNAME); ok {
+				alias = c.Target
 			}
 		}
-		var nextServers []string
-		for _, ns := range resp.Ns {
-			if n, ok := ns.(*dns.NS); ok {
-				nsName := n.Ns
-				if ip, hasGlue := glue[nsName]; hasGlue {
-					log.Printf("%s   %s (glue: %s)", indent, nsName, ip)
-					nextServers = append(nextServers, ip)
-				} else {
-					log.Printf("%s   %s (no glue, resolving...)", indent, nsName)
-					if resolvedIP, rErr := resolveA(nsName); rErr == nil {
-						nextServers = append(nextServers, resolvedIP)
+		if alias != "" {
+			question = alias
+			servers = roots
+			continue
+		}
+		next := []string{}
+		for _, rr := range response.Ns {
+			ns, ok := rr.(*dns.NS)
+			if !ok {
+				continue
+			}
+			found := false
+			for _, extra := range response.Extra {
+				if !strings.EqualFold(extra.Header().Name, ns.Ns) {
+					continue
+				}
+				switch a := extra.(type) {
+				case *dns.A:
+					next = append(next, net.JoinHostPort(a.A.String(), "53"))
+					found = true
+				case *dns.AAAA:
+					next = append(next, net.JoinHostPort(a.AAAA.String(), "53"))
+					found = true
+				}
+			}
+			if !found {
+				result.UsedSystemResolver = true
+				ips, err := net.DefaultResolver.LookupIPAddr(ctx, ns.Ns)
+				if err == nil {
+					for _, ip := range ips {
+						next = append(next, net.JoinHostPort(ip.IP.String(), "53"))
 					}
 				}
 			}
 		}
-		return traceIteration(domain, nextServers, depth+1)
+		if len(next) == 0 {
+			return result, nil
+		} // authoritative NODATA is a valid diagnostic outcome
+		servers = uniqueStrings(next)
 	}
-
-	log.Printf("%s-> No answer or delegation from %s", indent, targetServer)
-	return nil
+	return result, fmt.Errorf("DNS trace exceeded 12 hops (possible delegation/CNAME loop)")
 }
 
-func resolveA(domain string) (string, error) {
-	ips, err := net.LookupHost(domain)
-	if err != nil || len(ips) == 0 {
-		return "", fmt.Errorf("failed to resolve %s", domain)
-	}
-	return ips[0], nil
+type JitterResult struct {
+	Target      string  `json:"target"`
+	Sent        int     `json:"sent"`
+	Received    int     `json:"received"`
+	SendErrors  int     `json:"send_errors"`
+	LossPercent float64 `json:"loss_percent"`
+	MinMS       float64 `json:"min_ms"`
+	MaxMS       float64 `json:"max_ms"`
+	AverageMS   float64 `json:"average_ms"`
+	JitterMS    float64 `json:"jitter_ms"`
+	Explanation string  `json:"explanation"`
 }
 
-// UDPJitter sends count UDP probes to target:port at intervalMs cadence and
-// measures round-trip time, packet loss, and jitter from echo responses.
-// If the target has no echo service, one-way loss is reported instead.
-func UDPJitter(target string, port int, count int, intervalMs int) error {
-	if count <= 0 {
-		return fmt.Errorf("count must be > 0")
+func MeasureJitter(ctx context.Context, target string, port, count, intervalMS int) (JitterResult, error) {
+	result := JitterResult{Target: net.JoinHostPort(target, strconv.Itoa(port)), Explanation: "Requires an echo service. Only exact echoes of the current probe count; missing echoes cannot distinguish filtering from packet loss. Jitter is mean absolute consecutive RTT difference."}
+	if port < 1 || port > 65535 || count < 1 || count > 100000 || intervalMS < 1 || intervalMS > 60000 {
+		return result, fmt.Errorf("port 1-65535, count 1-100000, and interval 1-60000ms are required")
 	}
-	if intervalMs <= 0 {
-		intervalMs = 10
-	}
-
-	addr := net.JoinHostPort(target, strconv.Itoa(port))
-	log.Printf("UDP jitter test → %s  packets=%d  interval=%dms", addr, count, intervalMs)
-
-	conn, err := net.Dial("udp", addr)
+	conn, err := (&net.Dialer{}).DialContext(ctx, "udp", result.Target)
 	if err != nil {
-		return fmt.Errorf("failed to dial %s: %v", addr, err)
+		return result, err
 	}
 	defer conn.Close()
-
-	var rtts []time.Duration
-	sent, received := 0, 0
-	interval := time.Duration(intervalMs) * time.Millisecond
-
-	for i := 1; i <= count; i++ {
-		sendTime := time.Now()
-		payload := fmt.Sprintf("DARKPROBE-JITTER SEQ:%d TS:%d", i, sendTime.UnixNano())
-
-		if _, err := conn.Write([]byte(payload)); err != nil {
-			log.Printf("[!] Probe %d: send error: %v", i, err)
-			time.Sleep(interval)
-			continue
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	interval := time.Duration(intervalMS) * time.Millisecond
+	rtts := []time.Duration{}
+	for i := 0; i < count; i++ {
+		if err = ctx.Err(); err != nil {
+			break
 		}
-		sent++
-
-		// Wait up to one interval for an echo response.
-		conn.SetReadDeadline(time.Now().Add(interval))
-		buf := make([]byte, 256)
-		n, readErr := conn.Read(buf)
-		recvTime := time.Now()
-
-		if readErr == nil && n > 0 {
-			rtt := recvTime.Sub(sendTime)
-			rtts = append(rtts, rtt)
-			received++
-			log.Printf("Probe %3d: RTT=%.2f ms", i, msec(rtt))
+		start := time.Now()
+		deadline := start.Add(interval)
+		payload := []byte(fmt.Sprintf("DARKPROBE %d %d", start.UnixNano(), i))
+		if e := conn.SetDeadline(deadline); e != nil {
+			return result, e
+		}
+		if _, e := conn.Write(payload); e != nil {
+			result.SendErrors++
 		} else {
-			log.Printf("Probe %3d: no response", i)
-			// Sleep for remaining interval so cadence stays consistent.
-			if elapsed := time.Since(sendTime); elapsed < interval {
-				time.Sleep(interval - elapsed)
+			result.Sent++
+			buf := make([]byte, 512)
+			for {
+				n, e := conn.Read(buf)
+				if e != nil {
+					break
+				}
+				if bytes.Equal(buf[:n], payload) {
+					result.Received++
+					rtts = append(rtts, time.Since(start))
+					break
+				}
+			}
+		}
+		if i+1 < count {
+			if remaining := time.Until(deadline); remaining > 0 {
+				if e := waitContext(ctx, remaining); e != nil {
+					err = e
+					break
+				}
 			}
 		}
 	}
-
-	// ── Summary ──────────────────────────────────────────────────────────────
-	lossRate := 0.0
-	if sent > 0 {
-		lossRate = float64(sent-received) / float64(sent) * 100.0
+	if result.Sent > 0 {
+		result.LossPercent = float64(result.Sent-result.Received) * 100 / float64(result.Sent)
 	}
-	log.Printf("--- Jitter test complete ---")
-	log.Printf("Sent: %d  Received: %d  Loss: %.1f%%", sent, received, lossRate)
-
-	switch {
-	case len(rtts) >= 2:
-		minRTT, maxRTT := rtts[0], rtts[0]
-		var sum time.Duration
-		for _, r := range rtts {
+	if len(rtts) > 0 {
+		min, max, sum := rtts[0], rtts[0], time.Duration(0)
+		for i, r := range rtts {
+			if r < min {
+				min = r
+			}
+			if r > max {
+				max = r
+			}
 			sum += r
-			if r < minRTT {
-				minRTT = r
-			}
-			if r > maxRTT {
-				maxRTT = r
+			if i > 0 {
+				result.JitterMS += math.Abs(msec(r - rtts[i-1]))
 			}
 		}
-		avgRTT := sum / time.Duration(len(rtts))
-
-		// Jitter = mean absolute deviation between consecutive RTTs (RFC 3550 style).
-		var jitterSum float64
-		for i := 1; i < len(rtts); i++ {
-			jitterSum += math.Abs(float64(rtts[i]-rtts[i-1]) / float64(time.Millisecond))
+		result.MinMS = msec(min)
+		result.MaxMS = msec(max)
+		result.AverageMS = msec(sum) / float64(len(rtts))
+		if len(rtts) > 1 {
+			result.JitterMS /= float64(len(rtts) - 1)
 		}
-		avgJitter := jitterSum / float64(len(rtts)-1)
-
-		log.Printf("RTT  min=%.2f ms  max=%.2f ms  avg=%.2f ms  jitter=%.2f ms",
-			msec(minRTT), msec(maxRTT), msec(avgRTT), avgJitter)
-
-	case len(rtts) == 1:
-		log.Printf("RTT=%.2f ms (single response; cannot calculate jitter)", msec(rtts[0]))
-
-	default:
-		log.Printf("No echo responses received.")
-		log.Printf("Tip: run `socat UDP-LISTEN:%d,fork PIPE` on the target to enable echo.", port)
 	}
-
-	return nil
+	if ctx.Err() != nil {
+		return result, ctx.Err()
+	}
+	if result.Sent == 0 {
+		return result, fmt.Errorf("no probes were sent successfully")
+	}
+	return result, err
 }
-
-func msec(d time.Duration) float64 {
-	return float64(d.Microseconds()) / 1000.0
+func UDPJitter(target string, port, count, intervalMS int) error {
+	_, err := MeasureJitter(context.Background(), target, port, count, intervalMS)
+	return err
+}
+func msec(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
+func waitContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

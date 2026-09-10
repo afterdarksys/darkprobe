@@ -58,8 +58,11 @@ func prf512(key []byte, label []byte, data []byte) []byte {
 }
 
 func (w *WPADecrypter) ProcessEAPOL(dot11 *layers.Dot11, eapol *layers.EAPOL) {
+	if dot11 == nil || eapol == nil || len(dot11.Address1) != 6 || len(dot11.Address2) != 6 {
+		return
+	}
 	payload := eapol.Payload
-	if len(payload) < 45 {
+	if len(payload) < 95 {
 		return // Not a valid EAPOL Key frame
 	}
 
@@ -68,34 +71,42 @@ func (w *WPADecrypter) ProcessEAPOL(dot11 *layers.Dot11, eapol *layers.EAPOL) {
 	if !isPairwise {
 		return
 	}
-	
+
 	nonce := payload[13:45]
-	
+	if bytes.Equal(nonce, make([]byte, 32)) {
+		return
+	}
+
 	// Determine AP and Client
 	isAP := (dot11.Flags & layers.Dot11FlagsFromDS) != 0
 	var apMAC, clientMAC [6]byte
-	
+
 	if isAP {
-		copy(apMAC[:], dot11.Address2) // Transmitter (AP)
+		copy(apMAC[:], dot11.Address2)     // Transmitter (AP)
 		copy(clientMAC[:], dot11.Address1) // Receiver (Client)
 	} else {
 		copy(clientMAC[:], dot11.Address2) // Transmitter (Client)
-		copy(apMAC[:], dot11.Address1) // Receiver (AP)
+		copy(apMAC[:], dot11.Address1)     // Receiver (AP)
 	}
-	
+
 	clientMACStr := fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", clientMAC[0], clientMAC[1], clientMAC[2], clientMAC[3], clientMAC[4], clientMAC[5])
-	
+
 	state, ok := w.ClientStates[clientMACStr]
-	if !ok {
+	if !ok || state.BSSID != apMAC {
 		state = &WPAClientState{
 			ClientMAC: clientMAC,
 			BSSID:     apMAC,
 		}
 		w.ClientStates[clientMACStr] = state
 	}
-	
+
 	keyAck := (keyInfo & 0x0080) != 0 // Key ACK bit
-	
+
+	if keyAck && state.ANonce != nil && !bytes.Equal(state.ANonce, nonce) {
+		state.Valid = false
+		state.PTK = nil
+		state.SNonce = nil
+	}
 	if keyAck {
 		// Msg 1 or 3 -> From AP
 		state.ANonce = make([]byte, 32)
@@ -105,7 +116,7 @@ func (w *WPADecrypter) ProcessEAPOL(dot11 *layers.Dot11, eapol *layers.EAPOL) {
 		state.SNonce = make([]byte, 32)
 		copy(state.SNonce, nonce)
 	}
-	
+
 	if state.ANonce != nil && state.SNonce != nil && !state.Valid {
 		// Calculate PTK
 		minMac := clientMAC[:]
@@ -118,28 +129,37 @@ func (w *WPADecrypter) ProcessEAPOL(dot11 *layers.Dot11, eapol *layers.EAPOL) {
 		if bytes.Compare(minNonce, maxNonce) > 0 {
 			minNonce, maxNonce = maxNonce, minNonce
 		}
-		
+
 		data := make([]byte, 0, 76)
 		data = append(data, minMac...)
 		data = append(data, maxMac...)
 		data = append(data, minNonce...)
 		data = append(data, maxNonce...)
-		
+
 		state.PTK = prf512(w.pmk, []byte("Pairwise key expansion"), data)
 		state.Valid = true
-		log.Printf("[WPA2] Captured 4-Way Handshake. Derived PTK for %s", clientMACStr)
+		log.Printf("[WPA2] Derived candidate PTK from nonce observations for %s", clientMACStr)
 	}
 }
 
 func (w *WPADecrypter) DecryptPacket(dot11 *layers.Dot11, payload []byte) ([]byte, error) {
+	if dot11 == nil {
+		return nil, fmt.Errorf("missing 802.11 header")
+	}
 	if !dot11.Flags.WEP() {
 		return payload, nil
 	}
+	if len(dot11.Contents) < 24 || len(dot11.Address1) != 6 || len(dot11.Address2) != 6 || len(dot11.Address3) != 6 {
+		return nil, fmt.Errorf("truncated 802.11 header")
+	}
+	if dot11.Type.QOS() && len(dot11.Contents) < 26 {
+		return nil, fmt.Errorf("truncated QoS header")
+	}
 	// CCMP header is 8 bytes.
-	if len(payload) < 8 {
+	if len(payload) < 16 {
 		return nil, fmt.Errorf("payload too short for CCMP")
 	}
-	
+
 	pn := make([]byte, 6)
 	pn[0] = payload[7] // PN5
 	pn[1] = payload[6] // PN4
@@ -147,13 +167,13 @@ func (w *WPADecrypter) DecryptPacket(dot11 *layers.Dot11, payload []byte) ([]byt
 	pn[3] = payload[4] // PN2
 	pn[4] = payload[1] // PN1
 	pn[5] = payload[0] // PN0
-	
+
 	ccmpData := payload[8:]
-	
+
 	// Determine client MAC for PTK
 	isFromDS := (dot11.Flags & layers.Dot11FlagsFromDS) != 0
 	isToDS := (dot11.Flags & layers.Dot11FlagsToDS) != 0
-	
+
 	var clientMAC [6]byte
 	switch {
 	case !isFromDS && !isToDS: // IBSS
@@ -165,58 +185,58 @@ func (w *WPADecrypter) DecryptPacket(dot11 *layers.Dot11, payload []byte) ([]byt
 	case isFromDS && isToDS: // WDS
 		return nil, fmt.Errorf("WDS CCMP not supported")
 	}
-	
+
 	clientMACStr := fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", clientMAC[0], clientMAC[1], clientMAC[2], clientMAC[3], clientMAC[4], clientMAC[5])
 	state, ok := w.ClientStates[clientMACStr]
-	if !ok || !state.Valid {
+	if !ok || !state.Valid || len(state.PTK) < 48 {
 		return nil, fmt.Errorf("missing PTK for %s", clientMACStr)
 	}
-	
+
 	tk := state.PTK[32:48]
-	
+
 	c, err := aes.NewCipher(tk)
 	if err != nil {
 		return nil, err
 	}
-	
+
 	nonce := make([]byte, 13)
 	nonce[0] = 0 // Priority
 	copy(nonce[1:7], dot11.Address2)
 	copy(nonce[7:13], pn)
-	
+
 	ccm, err := aesccm.NewCCM(c, 8, 13)
 	if err != nil {
 		return nil, err
 	}
-	
+
 	aad := make([]byte, 22) // Standard data frame AAD length without QoS
 	if dot11.Type.MainType() == layers.Dot11TypeData && dot11.Type.QOS() {
 		aad = make([]byte, 24)
 	}
 
 	copy(aad[0:2], dot11.Contents[0:2])
-	aad[1] &= 0x8F // Mask out Power Management, More Data, WEP
+	aad[1] &= 0x8F  // Mask out Power Management, More Data, WEP
 	aad[1] &^= 0x40 // WEP bit = 0
 	copy(aad[2:8], dot11.Address1)
 	copy(aad[8:14], dot11.Address2)
 	copy(aad[14:20], dot11.Address3)
 	aad[20] = dot11.Contents[22] & 0x0F // Sequence Control (Fragment number)
 	aad[21] = 0
-	
+
 	if len(aad) > 22 {
 		aad[22] = dot11.Contents[24]
 		aad[23] = dot11.Contents[25] & 0x0F
 	}
-	
+
 	decrypted, err := ccm.Open(nil, nonce, ccmpData, aad)
 	if err != nil {
 		return nil, err
 	}
-	
+
 	// Remove LLC/SNAP header (8 bytes)
 	if len(decrypted) > 8 {
 		decrypted = decrypted[8:]
 	}
-	
+
 	return decrypted, nil
 }

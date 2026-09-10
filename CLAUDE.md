@@ -12,26 +12,29 @@ testing and defensive research.
 
 ## Common commands
 
-Requires Go 1.24+ and (for capture features) root / `CAP_NET_RAW`.
+Requires Go 1.25+ and (for capture features) root / `CAP_NET_RAW`.
 
 ```bash
-./build.sh build        # go mod tidy && go build -o darkprobe
-./build.sh all          # clean, build, install to /usr/local/bin
-./build.sh clean        # remove the binary
-go build -o darkprobe   # manual build
+./build.sh build        # builds bin/darkprobe and bin/darkprobed
+./build.sh all          # build and install both binaries (PREFIX configurable)
+./build.sh clean        # remove bin/darkprobe and bin/darkprobed
+go test -race ./...     # regression checks with loopback services
+go vet ./...
+python3 tests/cli_smoke.py ./bin/darkprobe
 ```
 
-The repo has a `test_script.star` Starlark plugin but no Go test files or Makefile;
-there is no lint/test target defined in-repo.
+The repository has Go regression tests, packet parser fuzz targets, and a Python
+CLI acceptance script. Tests use local listeners/generated captures; do not run
+external scans for validation. `./build.sh test` runs race tests and vet.
 
 Representative runtime usage (see README for the full set):
 
 ```bash
-./darkprobe                                   # auto-detect + scan local subnet
-./darkprobe --subnet 192.168.1.0/24           # scan a specific subnet
-sudo ./darkprobe sniff --interface en0 --duration 60s   # passive capture
-sudo ./darkprobe sniff --interface en0 --plugin-dir ./plugins  # with Starlark plugins
-./darkprobe radius|eapol|dns-trace|jitter|sip|cert ...  # test/diagnostic modules
+./bin/darkprobe                                   # auto-detect + scan local subnet
+./bin/darkprobe --subnet 192.168.1.0/24           # scan a specific subnet
+sudo ./bin/darkprobe sniff --interface en0 --duration 60s   # passive capture
+sudo ./bin/darkprobe sniff --interface en0 --plugin-dir ./plugins  # with Starlark plugins
+./bin/darkprobe radius|eapol|dns-trace|jitter|sip|cert ...  # test/diagnostic modules
 ```
 
 ## Architecture
@@ -62,5 +65,8 @@ Module path: `github.com/straticus1/ads-darkapi-io/darkprobe`.
 
 ## Notes
 
-The `TODO` file documents wireless limitations at an earlier point (it predates the WPA2-PSK
-decryption now present in `scanner/wpa2_decrypt.go`); treat it as historical.
+`TODO` documents current wireless and packet-level protocol limits. `ROADMAP.md`
+records delivered features and validation boundaries. New commands live in
+`workflows.go`; snapshot, monitor, timeline, capture and topology engines live in
+`scanner/`. Only `proto/` contains generated DarkProbe service bindings. Regenerate
+with `scripts/generate-proto.sh` using source-relative paths.
