@@ -1,10 +1,11 @@
 # DarkProbe roadmap — implemented
 
-The four roadmap features and supporting reliability changes now have working
+The roadmap features and supporting reliability changes now have working
 CLI paths and regression coverage. Usage examples are in README.md.
 
 | Area | Delivered | Verification |
 | --- | --- | --- |
+| Network memory | Private archive, chronological JSON and standalone HTML, scope-specific identities, observation graphs, incident links and quality warnings | Synthetic DNS loss, scope isolation, certificate rotation, HTML escaping, archive reimports, conflict preservation and incident timing |
 | Trustworthy observations | Versioned snapshots, canonical scan scope, vantage/time/completion metadata, atomic storage, compatibility checks, legacy array diff | Snapshot round-trip, preservation on failure, invalid schema/scope/time tests, CLI checks |
 | Explainable change monitoring | `monitor`, periodic `watch`, repeated-evidence confirmation, transient-loss reset, JSON-line alerts, saved history | Streak/reset/metadata tests and loopback CLI scenarios, interrupt check |
 | Service identity timelines | `timeline`, optional discovery TLS inspection, DNS/MAC/certificate evidence, confidence, ambiguous/shared identity handling | MAC moves/reassignment, queried-name exclusion, shared-certificate tests |

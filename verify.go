@@ -37,29 +37,7 @@ func checkSnapshot(path string) snapshotCheck {
 		return result
 	}
 	result.Kind = s.Kind
-	if !s.Complete {
-		fail("incomplete")
-	}
-	if c := s.Capture; c != nil {
-		if s.Kind != "capture" {
-			fail("unexpected_capture")
-		}
-		if c.DroppedEvents < 0 || c.DroppedHosts < 0 || c.Packets < 0 {
-			fail("invalid_counters")
-		}
-		if c.DroppedEvents > 0 {
-			fail("dropped_events")
-		}
-		if c.DroppedHosts > 0 {
-			fail("dropped_hosts")
-		}
-		if len(c.PluginErrors) > 0 {
-			fail("plugin_errors")
-		}
-		if c.Packets == 0 {
-			fail("empty_capture")
-		}
-	}
+	result.Issues = append(result.Issues, s.QualityIssues()...)
 	return result
 }
 

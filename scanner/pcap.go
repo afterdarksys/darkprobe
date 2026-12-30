@@ -98,6 +98,11 @@ func (ps *PassiveScanner) SniffNetwork(ctx context.Context, iface string, durati
 	}
 	defer handle.Close()
 	err = ps.consume(ctx, handle, handle.LinkType(), time.Now().Add(duration))
+	if stats, statErr := handle.Stats(); statErr == nil {
+		ps.mu.Lock()
+		ps.report.KernelDrops = &stats.PacketsDropped
+		ps.mu.Unlock()
+	}
 	return ps.getResults(), err
 }
 

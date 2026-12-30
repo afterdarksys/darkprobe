@@ -38,19 +38,23 @@ type DNSBinding struct {
 }
 
 type CaptureReport struct {
-	FirstPacket   time.Time      `json:"first_packet"`
-	LastPacket    time.Time      `json:"last_packet"`
-	Hosts         []PassiveHost  `json:"hosts"`
-	Neighbors     []NeighborInfo `json:"neighbors"`
-	RIP           []RIPInfo      `json:"rip"`
-	BGP           []BGPInfo      `json:"bgp"`
-	OSPF          []OSPFInfo     `json:"ospf"`
-	Events        []PacketEvent  `json:"events"`
-	DNS           []DNSBinding   `json:"dns"`
-	Packets       int            `json:"packets"`
-	DroppedEvents int            `json:"dropped_events"`
-	DroppedHosts  int            `json:"dropped_hosts"`
-	PluginErrors  []string       `json:"plugin_errors"`
+	FirstPacket      time.Time      `json:"first_packet"`
+	LastPacket       time.Time      `json:"last_packet"`
+	Hosts            []PassiveHost  `json:"hosts"`
+	Neighbors        []NeighborInfo `json:"neighbors"`
+	RIP              []RIPInfo      `json:"rip"`
+	BGP              []BGPInfo      `json:"bgp"`
+	OSPF             []OSPFInfo     `json:"ospf"`
+	Events           []PacketEvent  `json:"events"`
+	DNS              []DNSBinding   `json:"dns"`
+	Packets          int            `json:"packets"`
+	DroppedEvents    int            `json:"dropped_events"`
+	DroppedDNS       int            `json:"dropped_dns,omitempty"`
+	TruncatedPackets int            `json:"truncated_packets,omitempty"`
+	DecodeErrors     int            `json:"decode_errors,omitempty"`
+	KernelDrops      *int           `json:"kernel_drops,omitempty"`
+	DroppedHosts     int            `json:"dropped_hosts"`
+	PluginErrors     []string       `json:"plugin_errors"`
 }
 
 type packetReader interface {
@@ -197,6 +201,13 @@ func correlateEvents(events []PacketEvent) {
 
 func (ps *PassiveScanner) observePacket(p gopacket.Packet) {
 	ps.packetCount++
+	meta := p.Metadata()
+	if meta.Truncated || meta.Length > meta.CaptureLength {
+		ps.report.TruncatedPackets++
+	}
+	if p.ErrorLayer() != nil {
+		ps.report.DecodeErrors++
+	}
 	t := p.Metadata().Timestamp.UTC()
 	if !t.IsZero() {
 		if ps.report.FirstPacket.IsZero() || t.Before(ps.report.FirstPacket) {
@@ -266,8 +277,12 @@ func (ps *PassiveScanner) observePacket(p gopacket.Packet) {
 			ps.event(e)
 		}
 		for _, a := range dns.Answers {
-			if (a.Type == layers.DNSTypeA || a.Type == layers.DNSTypeAAAA) && a.IP != nil && len(ps.report.DNS) < ps.maxEvents {
-				ps.report.DNS = append(ps.report.DNS, DNSBinding{Name: string(a.Name), IP: a.IP.String(), Time: e.Time, TTL: a.TTL})
+			if (a.Type == layers.DNSTypeA || a.Type == layers.DNSTypeAAAA) && a.IP != nil {
+				if len(ps.report.DNS) >= ps.maxEvents {
+					ps.report.DroppedDNS++
+				} else {
+					ps.report.DNS = append(ps.report.DNS, DNSBinding{Name: string(a.Name), IP: a.IP.String(), Time: e.Time, TTL: a.TTL})
+				}
 				answer := e
 				answer.Kind = "dns_answer"
 				answer.Name = string(a.Name)

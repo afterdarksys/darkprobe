@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Network memory · DarkProbe</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f5ee;color:#162f31;font:16px/1.5 "Avenir Next",Verdana,sans-serif;overflow-wrap:anywhere}
+main{max-width:1080px;margin:auto;padding:4vw}
+header{border-top:5px solid;display:flex;justify-content:space-between;padding-top:12px;letter-spacing:.12em}
+header,time,code,small{font:14px/1.6 Menlo,Consolas,monospace}
+h1{font:normal clamp(38px,7vw,80px)/1 Georgia,serif;letter-spacing:-.05em;margin:.6em 0 .3em}
+p{max-width:76ch;margin:.5rem 0;color:#455b5b}
+nav{display:flex;gap:12px;flex-wrap:wrap;margin:28px 0;align-items:center}
+input,select{padding:12px;background:white;color:inherit;border:1px solid #809190;font:inherit;max-width:100%;min-width:0}
+input{flex:1 1 220px}
+select{flex:1 1 240px}
+h2{font-size:19px;border-bottom:2px solid;padding-bottom:8px;margin-top:36px}
+article{padding:15px 0 15px 24px;border-left:2px solid #accaBD;position:relative}
+article:before{content:"";position:absolute;left:-7px;top:21px;border-radius:50%;width:12px;height:12px;background:#087362}
+article.warn:before{background:#b74411}
+aside{padding:8px 12px;margin:8px 0;background:#ffe2ba;color:#803611}
+details{border-top:1px solid #c3cfca;padding:10px 0}
+summary{cursor:pointer}
+summary:hover,details[open]>summary{color:#006856}
+b{color:#056551;margin-right:10px}
+small{display:block;color:#47625f}
+code{display:block;padding:.6em;background:#e6ece6;margin:.4em 0}
+footer{margin-top:40px;border-top:1px solid;padding:12px 0}
+[hidden]{display:none}
+a{color:#035f54;text-underline-offset:3px}
+article:target{background:#e0eee3;outline:2px solid #087362}
+.tree{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);align-items:center;margin:14px 0}
+.root{padding:14px;background:#163e39;color:white}
+.branches{padding-left:20px;border-left:2px solid #568379;max-height:320px;overflow:auto}
+.branches details{position:relative;margin:8px 0;border:1px solid #b6cac3;padding:9px;background:white}
+.branches details:before{content:"";position:absolute;width:21px;left:-21px;top:19px;border-top:2px solid #568379}
+.branches [data-state=not_observed]{border-style:dashed;color:#86340b}
+.branches [data-state=changed],.branches [data-state=added]{border-left:4px solid #087362}
+.pair{border-left:3px solid #a65518;padding:6px 16px;margin:14px 0;background:#f0ebdf}
+@media(max-width:550px){.tree{display:block}.branches{margin-left:14px}}
+</style>
+</head>
+<body><main>
+<header><strong>DARKPROBE</strong><span>OFFLINE / 01</span></header>
+<h1>Network memory</h1>
+<p>{{len .Windows}} snapshots across {{len .Scopes}} observation scopes. Each comparison uses the previous snapshot with the same settings. Times show when collection finished.</p>
+<nav aria-label="Report filters">
+<select id="scope" aria-label="Observation scope"><option value="">All scopes</option>
+{{range .Scopes}}<option value="{{.ID}}">#{{.ID}} · {{.Scope.Vantage}} / {{.Scope.Interface}}{{.Scope.Subnet}} · {{.Kind}}</option>{{end}}
+</select>
+<input type="search" id="query" placeholder="Find an address, name or change" aria-label="Search evidence">
+<label><input type="checkbox" id="issues"> Quality issues only</label>
+</nav>
+{{if .Incidents}}
+<section id="incidents">
+<h2>Possible incidents</h2>
+<p>These links use collection finish times. Similar observations can have unrelated causes. Compare both records before drawing conclusions.</p>
+{{range .Incidents}}
+<div class="pair" data-left="s{{.Earlier}}" data-right="s{{.Later}}">
+{{.Reason}}
+{{if .QualityWarning}}<aside>Evidence quality warning in one or both comparisons</aside>{{end}}
+<div><a href="#s{{.Earlier}}">First record · {{printf "%.10s" .Earlier}}</a> ↔ <a href="#s{{.Later}}">Second record · {{printf "%.10s" .Later}}</a></div>
+</div>
+{{end}}
+</section>
+{{end}}
+<h2>Observation history</h2>
+<p>Graph branches connect a scope to its observations. They do not establish physical links. Dashed nodes appeared only in the previous snapshot.</p>
+<p id="count" role="status"></p>
+{{range .Windows}}
+{{$group := index $.Scopes (offset .ScopeID)}}
+<article id="s{{.SnapshotID}}" data-scope="{{.ScopeID}}" class="{{if or .Issues .BaselineIssues}}warn{{end}}">
+<time>{{.Finished.UTC.Format "2006-01-02 15:04:05.999999999 UTC"}}</time>
+<strong> · #{{.ScopeID}} {{$group.Scope.Vantage}} / {{$group.Scope.Interface}}{{$group.Scope.Subnet}}</strong>
+<small>Snapshot {{printf "%.10s" .SnapshotID}}</small>
+{{if .Baseline}}<small>Compared with {{.Baseline.UTC.Format "2006-01-02 15:04:05.999999999 UTC"}} · {{len .Changes}} changes</small>{{else}}<small>First observation in this scope</small>{{end}}
+{{if .BaselineIssues}}<aside>Previous snapshot{{range .BaselineIssues}} · {{.}}{{end}}</aside>{{end}}
+{{if .Issues}}<aside>Current snapshot{{range .Issues}} · {{.}}{{end}}</aside>{{end}}
+{{if .Nodes}}
+<details class="graph"><summary>Observation graph · {{len .Nodes}} nodes</summary>
+<label><input type="checkbox" class="changed"> Changes only</label>
+<div class="tree">
+<div class="root">{{$group.Scope.Vantage}}<br>{{$group.Scope.Interface}}{{$group.Scope.Subnet}}</div>
+<div class="branches">
+{{range .Nodes}}
+<details data-state="{{.Status}}"><summary>{{.Label}} <small>{{.Status}}</small></summary>
+<code>{{or .Detail "No additional metadata"}}</code></details>
+{{end}}
+<small class="none" hidden>No changed nodes</small>
+</div></div></details>
+{{end}}
+{{range .Changes}}
+<details><summary><b>{{.Kind}}</b> {{.Subject}}</summary>
+<code>{{or .Before "—"}} → {{or .After "—"}}</code><p>{{.Reason}}</p></details>
+{{end}}
+</article>
+{{end}}
+<section id="tracks">
+<h2>Identity evidence</h2>
+{{range .Scopes}}
+{{$id := .ID}}
+{{range .Devices}}
+<details data-scope="{{$id}}"><summary><b>#{{$id}} / {{.ID}}</b> {{(index .Observations 0).IP}} · {{len .Observations}} observations · {{.Confidence}} confidence</summary>
+<p>{{.Reason}}</p>{{range .Conflicts}}<aside>{{.}}</aside>{{end}}
+{{range .Observations}}
+<code>{{.Time.UTC.Format "2006-01-02 15:04:05.999999999 UTC"}} · {{.IP}} {{.MAC}} {{range .Names}}{{.}} {{end}}{{if .Ports}} TCP {{.Ports}}{{end}}
+{{range .Fingerprints}}<br>Leaf SHA-256 · {{.}}{{end}}</code>
+{{range .Evidence}}<small>{{.}}</small>{{end}}
+{{end}}
+</details>
+{{end}}{{end}}
+</section>
+<footer>Missing observations can reflect loss or filtering. Identity matches are estimates. Quality checks cover recorded counters only. This file contains sensitive inventory.</footer>
+</main>
+<script>
+const scope=document.querySelector('#scope'), query=document.querySelector('#query'), issues=document.querySelector('#issues');
+const pairs=[...document.querySelectorAll('.pair')];
+for(const pair of pairs){
+ for(const link of pair.querySelectorAll('a')){
+   const record=document.getElementById(link.hash.slice(1));
+   link.textContent=record.querySelector('time').textContent+record.querySelector('strong').textContent;
+   link.addEventListener('click',()=>{scope.value='';query.value='';issues.checked=false;filter()});
+ }
+}
+for(const toggle of document.querySelectorAll('.changed')){
+ toggle.addEventListener('change',()=>{
+   const tree=toggle.closest('.graph');
+   for(const node of tree.querySelectorAll('[data-state=observed]')) node.hidden=toggle.checked;
+   tree.querySelector('.none').hidden=!!tree.querySelector('[data-state]:not([hidden])');
+ });
+}
+const rows=[...document.querySelectorAll('[data-scope]')].map(el=>({el,text:el.textContent.toLowerCase()}));
+function filter(){
+ let windows=0, devices=0;
+ const term=query.value.trim().toLowerCase();
+ for(const {el,text} of rows){
+   el.hidden=(scope.value && scope.value!==el.dataset.scope) || !text.includes(term) || (issues.checked && !el.classList.contains('warn'));
+   if(!el.hidden) el.matches('article') ? windows++ : devices++;
+ }
+ for(const pair of pairs){
+   pair.hidden=document.getElementById(pair.dataset.left).hidden && document.getElementById(pair.dataset.right).hidden;
+ }
+ if(pairs.length) document.querySelector('#incidents').hidden=pairs.every(pair=>pair.hidden);
+ document.querySelector('#tracks').hidden=!devices;
+ document.querySelector('#count').textContent=windows+' snapshots · '+devices+' identity tracks shown';
+}
+document.querySelector('nav').addEventListener('input',filter);
+filter();
+</script></body></html>

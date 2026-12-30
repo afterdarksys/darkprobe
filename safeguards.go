@@ -21,7 +21,7 @@ func destinationPath(path string) (string, error) {
 func validatePaths(command string, args []string) error {
 	inputs := []string{tlsCertFile, clientCertFile, clientKeyFile, jwtFile, apiKeyFile}
 	switch command {
-	case "verify", "replay", "diff", "monitor", "timeline", "topology":
+	case "memory", "verify", "replay", "diff", "monitor", "timeline", "topology":
 		inputs = append(inputs, args...)
 	}
 	var previous string

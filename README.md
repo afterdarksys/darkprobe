@@ -20,6 +20,75 @@ networks. Live capture needs root or the appropriate capture capabilities.
 `PREFIX=/your/path ./build.sh install` installs both binaries without invoking
 sudo automatically.
 
+## Review network memory offline
+
+```sh
+./bin/darkprobe memory baseline.json current.json --output history.json
+./bin/darkprobe memory baseline.json current.json --html --output history.html
+```
+
+Open the HTML file locally. Filter by scope, search for a device or change,
+or select **Quality issues only** to see comparisons affected by warnings.
+Expand a change to inspect its before and after values. Expand a device to
+review observations, confidence and conflicting evidence. Reports contain
+sensitive inventory and require no external resources.
+
+The command reads complete snapshots in any order. Each distinct kind and
+collection scope has its own baseline and device IDs. Overlapping snapshots
+within a scope are rejected. The first snapshot establishes the baseline,
+then each subsequent snapshot is compared with its immediate predecessor.
+Discovery comparisons include host and port changes and leaf certificate
+changes for the same IP, port and server name when both fingerprints are
+available. Capture comparisons cover neighbors and routing advertisements.
+Observation times do not establish causation or the exact time of a change.
+
+JSON uses `darkprobe.memory.v1`. Join `windows[].scope_id` to `scopes[].id`.
+Scope and device IDs are local to a report. Each window includes a
+`snapshot_id` computed from the SHA-256 digest of the snapshot re-encoded
+by DarkProbe. It identifies content across imports and does not authenticate
+the source. `baseline_id` points to the previous window in that scope.
+
+### Keep a local archive
+
+```sh
+./bin/darkprobe memory --store ./lab-history baseline.json current.json
+./bin/darkprobe memory --store ./lab-history next.json --output review.json
+./bin/darkprobe memory --store ./lab-history --html --output review.html
+```
+
+The first import creates a private directory (0700) under an existing
+parent. Use a dedicated directory and keep reports outside it. Subsequent
+imports skip duplicate snapshot IDs. With no input files the command only
+reads the archive. Without `--store`, only supplied files are used.
+
+The archive contains full, unencrypted snapshots in `history.json` (0600).
+The command locks the directory, checks the combined history and replaces
+the archive atomically before writing a report. A conflicting observation
+leaves existing history intact. If report output fails after import, rerun
+without the input files. The full archive is loaded into memory on each run.
+There is no background collection, retention limit or automatic deletion.
+
+### Explore observations and possible incidents
+
+Expand **Observation graph** under a snapshot to inspect the hosts, services
+with changes, neighbors and routing observations associated with that scope.
+Expand individual nodes for details or select **Changes only**. Dashed nodes
+show observations missing from the current window. A branch represents an
+observation from that scope and does not imply a physical path.
+
+For each changed snapshot, DarkProbe checks the latest changed snapshot in
+each other scope that finished within the preceding five minutes. It links
+discovery and topology changes at the same vantage, or identical changes of
+the same collection kind at different vantages. The latter requires matching
+subjects, change types and before/after values. Shared private addresses,
+clock skew and collection schedules can produce misleading coincidences.
+
+Each entry in `incidents` references two snapshot IDs and includes the
+reason for the link. A quality warning covers both snapshots and their
+baselines. Following either link in HTML clears filters to reveal the record.
+
+Run `python3 tests/memory_smoke.py ./bin/darkprobe` for an offline check.
+
 ## Verify saved evidence offline
 
 ```sh
@@ -34,7 +103,10 @@ Keep the audit file outside the set of inputs on later runs.
 
 Checks include schema and scope validation, incomplete runs, broad file
 permissions, missing or nonregular inputs, empty captures, invalid counters,
-dropped hosts or events, and plugin errors. A successful check cannot establish
+dropped hosts, events or DNS bindings, truncated packets, decoder errors,
+reported kernel drops and plugin errors. Older captures can lack these
+counters. Kernel drop statistics depend on live capture support and are
+unavailable on replay. Older strict readers can reject new counter fields. A successful check cannot establish
 provenance, detect all tampering, or guarantee complete network visibility.
 Validate chronological compatibility separately when comparing snapshots.
 

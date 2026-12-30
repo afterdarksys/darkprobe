@@ -223,13 +223,18 @@ func WriteJSONFile(path string, value any) error {
 	if err != nil {
 		return err
 	}
+	return WriteReportFile(path, append(b, '\n'))
+}
+
+// WriteReportFile atomically replaces a report with a private file.
+func WriteReportFile(path string, b []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".darkprobe-*.tmp")
 	if err != nil {
 		return err
 	}
 	name := f.Name()
 	defer os.Remove(name)
-	if _, err = f.Write(append(b, '\n')); err != nil {
+	if _, err = f.Write(b); err != nil {
 		f.Close()
 		return err
 	}
