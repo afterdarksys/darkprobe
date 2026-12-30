@@ -33,6 +33,10 @@ func TestJWTProtectsUnaryAndStreaming(t *testing.T) {
 		return token
 	}
 	valid := sign(secret, time.Now().Add(time.Hour))
+	noExpiry, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{}).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name    string
 		values  []string
@@ -40,6 +44,7 @@ func TestJWTProtectsUnaryAndStreaming(t *testing.T) {
 	}{
 		{"missing", nil, false}, {"malformed", []string{"Bearer garbage"}, false},
 		{"wrong signature", []string{"Bearer " + sign("wrong", time.Now().Add(time.Hour))}, false},
+		{"no expiration", []string{"Bearer " + noExpiry}, false},
 		{"expired", []string{"Bearer " + sign(secret, time.Now().Add(-time.Hour))}, false},
 		{"valid", []string{"Bearer " + valid}, true}, {"no bearer", []string{valid}, false},
 		{"duplicate", []string{"Bearer " + valid, "Bearer " + valid}, false},

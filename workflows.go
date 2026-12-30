@@ -11,7 +11,6 @@ import (
 
 	"github.com/spf13/cobra"
 	pb "github.com/straticus1/ads-darkapi-io/darkprobe/proto"
-	"github.com/straticus1/ads-darkapi-io/darkprobe/reporter"
 	"github.com/straticus1/ads-darkapi-io/darkprobe/scanner"
 )
 
@@ -187,8 +186,8 @@ func runSniff(cmd *cobra.Command, args []string) error {
 	if err = emit(s.Capture); err != nil {
 		return err
 	}
-	if endpointFlag != "" && resolveToken() != "" {
-		return reporter.NewClient(endpointFlag, resolveToken()).ReportPassive(cmd.Context(), "iface:"+interfaceFlag, s.Capture.Hosts)
+	if telemetry != nil {
+		return telemetry.ReportPassive(cmd.Context(), "iface:"+interfaceFlag, s.Capture.Hosts)
 	}
 	return nil
 }
@@ -420,13 +419,11 @@ func validateCommandFlags(cmd *cobra.Command, args []string) error {
 		default:
 			return fmt.Errorf("--snapshot is not supported by %s", cmd.Name())
 		}
-		if outputFile != "" {
-			a, _ := filepath.Abs(snapshotFile)
-			b, _ := filepath.Abs(outputFile)
-			if a == b {
-				return fmt.Errorf("--snapshot and --output must use different files")
-			}
-		}
 	}
-	return nil
+	if err := validatePaths(cmd.Name(), args); err != nil {
+		return err
+	}
+	var err error
+	telemetry, err = configuredReporter(cmd.Name())
+	return err
 }

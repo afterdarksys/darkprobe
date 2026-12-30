@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/straticus1/ads-darkapi-io/darkprobe/internal/privatefile"
 	pb "github.com/straticus1/ads-darkapi-io/darkprobe/proto"
 	"github.com/straticus1/ads-darkapi-io/darkprobe/reporter"
 	"github.com/straticus1/ads-darkapi-io/darkprobe/scanner"
@@ -31,6 +32,8 @@ var (
 	// Reporting
 	endpointFlag string
 	apiKeyFlag   string
+	apiKeyFile   string
+	telemetry    *reporter.DarkAPIClient
 	jsonOutput   bool
 	outputFile   string
 
@@ -114,7 +117,7 @@ func getRemoteClient(parent context.Context) (*grpc.ClientConn, pb.DarkProbeServ
 		return nil, nil, nil, fmt.Errorf("failed to create gRPC client: %v", err)
 	}
 
-	tokenBytes, err := os.ReadFile(jwtFile)
+	tokenBytes, err := privatefile.Read(jwtFile)
 	if err != nil {
 		conn.Close()
 		return nil, nil, nil, fmt.Errorf("failed to read JWT file: %v", err)
@@ -181,7 +184,8 @@ var sipCmd = &cobra.Command{Use: "sip [target]", Short: "Inspect a SIP OPTIONS r
 
 func init() {
 	// Persistent (all commands)
-	rootCmd.PersistentFlags().StringVar(&endpointFlag, "endpoint", "https://api.darkapi.io/api/v1/darkprobe/telemetry", "DarkAPI telemetry endpoint")
+	rootCmd.PersistentFlags().StringVar(&endpointFlag, "endpoint", "", "Opt in to reporting with an explicit HTTPS endpoint")
+	rootCmd.PersistentFlags().StringVar(&apiKeyFile, "api-key-file", "", "Private DarkAPI token file (preferred over --api-key)")
 	rootCmd.PersistentFlags().StringVar(&apiKeyFlag, "api-key", "", "DarkAPI key (or set DARKAPI_TOKEN)")
 	rootCmd.PersistentFlags().StringVar(&daemonAddr, "daemon-addr", "", "gRPC daemon address (e.g. localhost:50051)")
 	rootCmd.PersistentFlags().StringVar(&tlsCertFile, "tls", "", "CA cert for mTLS (PEM)")
@@ -249,13 +253,6 @@ func guessDefaultSubnet() string {
 	return ""
 }
 
-func resolveToken() string {
-	if apiKeyFlag != "" {
-		return apiKeyFlag
-	}
-	return os.Getenv("DARKAPI_TOKEN")
-}
-
 func parsePorts(s string) ([]int, error) {
 	if s == "" {
 		return nil, nil
@@ -312,15 +309,10 @@ func writeOutput(v any) error {
 }
 
 func reportActive(ctx context.Context, subnet string, hosts []scanner.Host) error {
-	if endpointFlag == "" {
+	if telemetry == nil {
 		return nil
 	}
-	token := resolveToken()
-	if token == "" {
-		return nil
-	}
-	client := reporter.NewClient(endpointFlag, token)
-	if err := client.Report(ctx, subnet, hosts); err != nil {
+	if err := telemetry.Report(ctx, subnet, hosts); err != nil {
 		return fmt.Errorf("reporting failed: %w", err)
 	}
 	log.Printf("Telemetry reported to DarkAPI.")

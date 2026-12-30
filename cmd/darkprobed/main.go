@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/straticus1/ads-darkapi-io/darkprobe/internal/privatefile"
 	pb "github.com/straticus1/ads-darkapi-io/darkprobe/proto"
 	"github.com/straticus1/ads-darkapi-io/darkprobe/scanner"
 	"google.golang.org/grpc"
@@ -35,7 +36,7 @@ func authenticate(ctx context.Context, secret string) error {
 	}
 	token, err := jwt.Parse(strings.TrimPrefix(vals[0], "Bearer "), func(t *jwt.Token) (interface{}, error) {
 		return []byte(secret), nil
-	}, jwt.WithValidMethods([]string{"HS256", "HS384", "HS512"}))
+	}, jwt.WithExpirationRequired(), jwt.WithValidMethods([]string{"HS256", "HS384", "HS512"}))
 	if err != nil || !token.Valid {
 		return status.Error(codes.Unauthenticated, "invalid JWT token")
 	}
@@ -234,13 +235,27 @@ func main() {
 	certFile := flag.String("cert", "", "Server TLS certificate (PEM)")
 	keyFile := flag.String("key", "", "Server TLS private key (PEM)")
 	caFile := flag.String("ca", "", "CA certificate for client verification (PEM)")
-	jwtSecret := flag.String("jwt-secret", "", "Shared secret for JWT validation")
+	jwtSecret := flag.String("jwt-secret", "", "Deprecated: use --jwt-secret-file to avoid process-list exposure")
+	secretFile := flag.String("jwt-secret-file", "", "Private file containing the JWT validation secret")
 	flag.Parse()
 
+	if *secretFile != "" {
+		if *jwtSecret != "" {
+			log.Fatal("choose only one JWT secret source")
+		}
+		value, err := privatefile.Read(*secretFile)
+		if err != nil {
+			log.Fatal(err)
+		}
+		*jwtSecret = string(value)
+	}
 	if *certFile == "" || *keyFile == "" || *caFile == "" || *jwtSecret == "" {
 		log.Fatalf("All TLS and JWT parameters must be provided")
 	}
 
+	if len(*jwtSecret) < 32 || strings.TrimSpace(*jwtSecret) != *jwtSecret || strings.ContainsAny(*jwtSecret, "\r\n") {
+		log.Fatal("JWT secret must be at least 32 bytes on one line without surrounding whitespace")
+	}
 	// Load server cert.
 	cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
 	if err != nil {
@@ -255,7 +270,7 @@ func main() {
 	if !caPool.AppendCertsFromPEM(caData) {
 		log.Fatalf("failed to append CA certs")
 	}
-	tlsCreds := credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: caPool})
+	tlsCreds := credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: caPool})
 
 	opts := []grpc.ServerOption{grpc.Creds(tlsCreds), grpc.UnaryInterceptor(jwtInterceptor(*jwtSecret)), grpc.StreamInterceptor(jwtStreamInterceptor(*jwtSecret))}
 	grpcServer := grpc.NewServer(opts...)

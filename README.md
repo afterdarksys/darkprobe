@@ -20,6 +20,30 @@ networks. Live capture needs root or the appropriate capture capabilities.
 `PREFIX=/your/path ./build.sh install` installs both binaries without invoking
 sudo automatically.
 
+## Verify saved evidence offline
+
+```sh
+./bin/darkprobe verify baseline.json current.json --output audit.json
+```
+
+The command checks files independently and writes a JSON summary even when
+some files fail. Exit 0 means all passed. Exit 1 means a quality issue or an
+execution error. The report includes file paths, snapshot kinds and issue
+codes. It omits network inventory, raw parser messages and plugin output.
+Keep the audit file outside the set of inputs on later runs.
+
+Checks include schema and scope validation, incomplete runs, broad file
+permissions, missing or nonregular inputs, empty captures, invalid counters,
+dropped hosts or events, and plugin errors. A successful check cannot establish
+provenance, detect all tampering, or guarantee complete network visibility.
+Validate chronological compatibility separately when comparing snapshots.
+
+The CLI refuses output paths that alias supplied evidence or credential
+files, including hard links. Use regular output files and distinct snapshot
+and report paths. Symlink output destinations are rejected.
+
+Run `python3 tests/evidence_smoke.py ./bin/darkprobe` for an offline check.
+
 ## Discover and save trustworthy observations
 
 ```sh
@@ -206,7 +230,7 @@ EAPOL results establish injection completion, not switch authentication state.
 
 ```sh
 sudo ./bin/darkprobed --listen localhost:50051 \
-  --cert server.crt --key server.key --ca ca.crt --jwt-secret SHARED_SECRET
+  --cert server.crt --key server.key --ca ca.crt --jwt-secret-file /etc/darkprobe/jwt.key
 
 ./bin/darkprobe discover --daemon-addr localhost:50051 \
   --tls ca.crt --client-cert client.crt --client-key client.key --jwt token.json \
@@ -215,7 +239,13 @@ sudo ./bin/darkprobed --listen localhost:50051 \
 ```
 
 `token.json` contains `{"token":"SIGNED_JWT"}`. Both client certificates and a
-signed HMAC JWT are required. Unary and streaming RPCs enforce JWT checks.
+signed HMAC JWT with an unexpired `exp` claim are required at RPC admission.
+Daemon secrets must contain at least 32 bytes on one line. Use a randomly
+generated secret and rotate any short legacy secret before upgrading.
+The legacy `--jwt-secret` flag exposes its value in process arguments.
+Use a private secret file instead. JWT, daemon secret and API token files
+must be regular files owned by the effective user, with mode 0600 or 0400,
+no symlink at the final component and a maximum size of 64 KiB.
 `discover`, `watch`, `sniff`, and `cert` support remote execution; local analysis
 commands reject remote flags. Discovery options and complete structured results
 cross the RPC boundary. Upgrade both binaries together for snapshot support.
@@ -233,10 +263,17 @@ The authoritative schema is `proto/darkprobe.proto`. With `protoc`,
 
 ## Telemetry
 
-`discover` and `sniff` report to the configured `--endpoint` when `--api-key` or
-`DARKAPI_TOKEN` is supplied. Set `--endpoint ''` to disable reporting. Offline
-commands and `watch` do not send telemetry. No network credentials are stored in
-snapshots.
+Reporting is off by default, even if the environment contains `DARKAPI_TOKEN`.
+To retain reporting after upgrading, explicitly supply the trusted HTTPS
+`--endpoint` on each `discover` or `sniff` invocation. Use `--api-key-file`
+for a private single-line token, or supply `DARKAPI_TOKEN`. The legacy
+`--api-key` remains available but exposes its value in process arguments.
+An explicit credential flag requires an endpoint. The two credential flags
+are mutually exclusive. Explicit credentials take precedence over the environment.
+
+The client rejects embedded credentials, query strings, fragments, plaintext
+HTTP and redirects. Offline commands and `watch` reject reporting options.
+Treat reports as sensitive network inventory.
 
 ## Project status
 

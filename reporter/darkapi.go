@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/straticus1/ads-darkapi-io/darkprobe/scanner"
@@ -56,7 +59,25 @@ func (c *DarkAPIClient) ReportPassive(ctx context.Context, network string, hosts
 	return c.send(ctx, p)
 }
 
+// Validate before collecting any data and again at the point of use.
+func (c *DarkAPIClient) Validate() error {
+	u, err := url.Parse(c.Endpoint)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(c.Endpoint, "#") || u.Opaque != "" {
+		return errors.New("reporting requires an HTTPS endpoint without credentials, query or fragment")
+	}
+	if c.Token == "" || strings.IndexFunc(c.Token, func(r rune) bool { return r < 33 || r > 126 }) != -1 {
+		return errors.New("reporting requires a nonempty printable API token without spaces")
+	}
+	if c.Client == nil {
+		return errors.New("reporting client is missing")
+	}
+	return nil
+}
+
 func (c *DarkAPIClient) send(ctx context.Context, p Payload) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(p)
 	if err != nil {
 		return fmt.Errorf("failed to marshal payload: %w", err)
@@ -70,9 +91,18 @@ func (c *DarkAPIClient) send(ctx context.Context, p Payload) error {
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.Client.Do(req)
+	// Redirects must never forward a report or turn a POST into a successful GET.
+	client := *c.Client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to send report: %w", err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
+		return errors.New("report delivery failed before an HTTP response")
 	}
 	defer resp.Body.Close()
 
