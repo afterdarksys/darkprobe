@@ -13,6 +13,9 @@ SDK; on Debian/Ubuntu install `libpcap-dev`.
 ./build.sh                       # builds bin/darkprobe and bin/darkprobed
 ./build.sh test                  # race-enabled tests and go vet
 python3 tests/cli_smoke.py ./bin/darkprobe
+python3 tests/evidence_smoke.py ./bin/darkprobe
+python3 tests/memory_smoke.py ./bin/darkprobe
+python3 tests/security_smoke.py ./bin/darkprobe ./bin/darkprobed
 ```
 
 Tests use generated captures and local listeners. They do not scan external
@@ -53,6 +56,7 @@ the source. `baseline_id` points to the previous window in that scope.
 ```sh
 ./bin/darkprobe memory --store ./lab-history baseline.json current.json
 ./bin/darkprobe memory --store ./lab-history next.json --output review.json
+./bin/darkprobe memory --store ./lab-history --keep-last 100 next.json
 ./bin/darkprobe memory --store ./lab-history --html --output review.html
 ```
 
@@ -65,8 +69,19 @@ The archive contains full, unencrypted snapshots in `history.json` (0600).
 The command locks the directory, checks the combined history and replaces
 the archive atomically before writing a report. A conflicting observation
 leaves existing history intact. If report output fails after import, rerun
-without the input files. The full archive is loaded into memory on each run.
-There is no background collection, retention limit or automatic deletion.
+without the input files. Each import atomically retains the newest 500 snapshots
+across all scopes by observation start time; set `--keep-last N` to change that
+positive limit. Duplicate-only imports also apply retention. Invalid or
+conflicting snapshots are rejected before pruning. Reports use retained history,
+so the earliest remaining snapshot in each scope becomes its baseline.
+Read-only runs do not prune. There is no background collection or age-based expiry.
+
+Each snapshot file and the complete archive are limited to 64 MiB on both read
+and write. Oversized input is rejected with a size-limit error; an oversized
+import leaves the previous archive intact. Reduce `--keep-last` when the retained
+archive would exceed the byte limit. The bounded archive is loaded on each run;
+comparison reports are built only for retained snapshots. `diff` reads only its
+two specified files, once each.
 
 ### Explore observations and possible incidents
 
@@ -301,8 +316,12 @@ EAPOL results establish injection completion, not switch authentication state.
 ## Remote daemon
 
 ```sh
+./bin/darkprobe token --jwt-secret-file /etc/darkprobe/jwt.key \
+  --jwt-issuer office --expires-in 1h --output token.json
+
 sudo ./bin/darkprobed --listen localhost:50051 \
-  --cert server.crt --key server.key --ca ca.crt --jwt-secret-file /etc/darkprobe/jwt.key
+  --cert server.crt --key server.key --ca ca.crt \
+  --jwt-secret-file /etc/darkprobe/jwt.key --jwt-issuer office
 
 ./bin/darkprobe discover --daemon-addr localhost:50051 \
   --tls ca.crt --client-cert client.crt --client-key client.key --jwt token.json \
@@ -311,10 +330,18 @@ sudo ./bin/darkprobed --listen localhost:50051 \
 ```
 
 `token.json` contains `{"token":"SIGNED_JWT"}`. Both client certificates and a
-signed HMAC JWT with an unexpired `exp` claim are required at RPC admission.
+signed HMAC JWT with an unexpired `exp` claim and audience `darkprobed` are required
+at RPC admission. The daemon accepts only HS256, HS384 and HS512. If
+`--jwt-issuer` is configured, tokens must include that exact issuer. The offline
+`token` command mints HS256 tokens with this audience and an optional matching
+issuer; it requires a private secret file and writes only to a private `--output`
+file. Its default lifetime is one hour (allowed range: one second to 24 hours).
+Existing tokens without this audience must be reissued. Both daemon and client
+require TLS 1.3 and verify certificates.
 Daemon secrets must contain at least 32 bytes on one line. Use a randomly
 generated secret and rotate any short legacy secret before upgrading.
-The legacy `--jwt-secret` flag exposes its value in process arguments.
+The legacy `--jwt-secret` flag exposes its value in process arguments and prints
+a deprecation warning pointing to `--jwt-secret-file`.
 Use a private secret file instead. JWT, daemon secret and API token files
 must be regular files owned by the effective user, with mode 0600 or 0400,
 no symlink at the final component and a maximum size of 64 KiB.
@@ -339,13 +366,22 @@ Reporting is off by default, even if the environment contains `DARKAPI_TOKEN`.
 To retain reporting after upgrading, explicitly supply the trusted HTTPS
 `--endpoint` on each `discover` or `sniff` invocation. Use `--api-key-file`
 for a private single-line token, or supply `DARKAPI_TOKEN`. The legacy
-`--api-key` remains available but exposes its value in process arguments.
+`--api-key` remains available but exposes its value in process arguments and
+prints a deprecation warning pointing to `--api-key-file`.
 An explicit credential flag requires an endpoint. The two credential flags
 are mutually exclusive. Explicit credentials take precedence over the environment.
 
 The client rejects embedded credentials, query strings, fragments, plaintext
 HTTP and redirects. Offline commands and `watch` reject reporting options.
 Treat reports as sensitive network inventory.
+
+Threats: audience/issuer validation and TLS 1.3 protect daemon admission from
+cross-service tokens and protocol downgrades. Private, locked archives, bounded
+file I/O and retention limit disclosure, concurrent writes and storage growth.
+These controls do not authenticate snapshot provenance, encrypt archives, prevent
+replay of a still-valid stolen token, or protect a compromised local account or
+signing secret. Negative tests cover token rejection, TLS downgrade refusal,
+oversized input/output, unsafe stores, lock contention and failed imports.
 
 ## Project status
 

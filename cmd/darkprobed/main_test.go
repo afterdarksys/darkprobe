@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	pb "github.com/straticus1/ads-darkapi-io/darkprobe/proto"
 	"github.com/straticus1/ads-darkapi-io/darkprobe/scanner"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,43 +29,73 @@ func (s testStream) Context() context.Context { return s.ctx }
 
 func TestJWTProtectsUnaryAndStreaming(t *testing.T) {
 	secret := "test-secret"
-	sign := func(key string, expiry time.Time) string {
-		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"exp": expiry.Unix()}).SignedString([]byte(key))
+	issuer := "lab-issuer"
+	sign := func(method jwt.SigningMethod, key any, claims jwt.MapClaims) string {
+		token, err := jwt.NewWithClaims(method, claims).SignedString(key)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return token
 	}
-	valid := sign(secret, time.Now().Add(time.Hour))
-	noExpiry, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{}).SignedString([]byte(secret))
+	claims := func() jwt.MapClaims {
+		return jwt.MapClaims{"aud": "darkprobed", "iss": issuer, "exp": time.Now().Add(time.Hour).Unix()}
+	}
+	valid := sign(jwt.SigningMethodHS256, []byte(secret), claims())
+	changed := func(field string, value any) string {
+		c := claims()
+		if value == nil {
+			delete(c, field)
+		} else {
+			c[field] = value
+		}
+		return sign(jwt.SigningMethodHS256, []byte(secret), c)
+	}
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
+	parts := strings.Split(valid, ".")
+	parts[1] = base64.RawURLEncoding.EncodeToString([]byte(`{"aud":"darkprobed","iss":"lab-issuer","exp":4102444800}`))
+	tampered := strings.Join(parts, ".")
 	for _, tc := range []struct {
 		name    string
 		values  []string
 		allowed bool
 	}{
 		{"missing", nil, false}, {"malformed", []string{"Bearer garbage"}, false},
-		{"wrong signature", []string{"Bearer " + sign("wrong", time.Now().Add(time.Hour))}, false},
-		{"no expiration", []string{"Bearer " + noExpiry}, false},
-		{"expired", []string{"Bearer " + sign(secret, time.Now().Add(-time.Hour))}, false},
+		{"wrong signature", []string{"Bearer " + sign(jwt.SigningMethodHS256, []byte("wrong"), claims())}, false},
+		{"no expiration", []string{"Bearer " + changed("exp", nil)}, false},
+		{"expired", []string{"Bearer " + changed("exp", time.Now().Add(-time.Hour).Unix())}, false},
+		{"wrong audience", []string{"Bearer " + changed("aud", "other-service")}, false},
+		{"missing audience", []string{"Bearer " + changed("aud", nil)}, false},
+		{"wrong issuer", []string{"Bearer " + changed("iss", "other-issuer")}, false},
+		{"missing issuer", []string{"Bearer " + changed("iss", nil)}, false},
+		{"wrong algorithm", []string{"Bearer " + sign(jwt.SigningMethodEdDSA, privateKey, claims())}, false},
+		{"none algorithm", []string{"Bearer " + sign(jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType, claims())}, false},
+		{"tampered", []string{"Bearer " + tampered}, false},
 		{"valid", []string{"Bearer " + valid}, true}, {"no bearer", []string{valid}, false},
 		{"duplicate", []string{"Bearer " + valid, "Bearer " + valid}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := metadata.NewIncomingContext(context.Background(), metadata.MD{"authorization": tc.values})
 			called := false
-			_, err := jwtInterceptor(secret)(ctx, nil, &grpc.UnaryServerInfo{}, func(context.Context, interface{}) (interface{}, error) { called = true; return nil, nil })
+			_, err := jwtInterceptor(secret, issuer)(ctx, nil, &grpc.UnaryServerInfo{}, func(context.Context, interface{}) (interface{}, error) { called = true; return nil, nil })
 			if called != tc.allowed || (!tc.allowed && status.Code(err) != codes.Unauthenticated) || (tc.allowed && err != nil) {
 				t.Fatalf("unary called=%v err=%v", called, err)
 			}
 			called = false
-			err = jwtStreamInterceptor(secret)(nil, testStream{ctx: ctx}, &grpc.StreamServerInfo{}, func(interface{}, grpc.ServerStream) error { called = true; return nil })
+			err = jwtStreamInterceptor(secret, issuer)(nil, testStream{ctx: ctx}, &grpc.StreamServerInfo{}, func(interface{}, grpc.ServerStream) error { called = true; return nil })
 			if called != tc.allowed || (!tc.allowed && status.Code(err) != codes.Unauthenticated) || (tc.allowed && err != nil) {
 				t.Fatalf("stream called=%v err=%v", called, err)
 			}
 		})
+	}
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+changed("iss", nil)))
+	if err := authenticate(ctx, secret, ""); err != nil {
+		t.Fatalf("issuer should be optional when unconfigured: %v", err)
+	}
+	if err := authenticate(ctx, "", ""); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("empty secret accepted: %v", err)
 	}
 }
 

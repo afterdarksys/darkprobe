@@ -1,3 +1,5 @@
+// Threats: bounded snapshot I/O limits file-driven resource exhaustion; it does
+// not authenticate evidence or impose a total budget across caller-supplied files.
 package scanner
 
 import (
@@ -11,10 +13,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"syscall"
 	"time"
 )
 
 const SnapshotVersion = 1
+
+const MaxSnapshotBytes = 64 << 20
 
 type ScanScope struct {
 	Concurrency int           `json:"concurrency,omitempty"`
@@ -188,12 +193,48 @@ func CompareSnapshots(a, b Snapshot) (ScanDiff, error) {
 
 func ReadSnapshot(path string) (Snapshot, error) {
 	var s Snapshot
-	data, err := os.ReadFile(path)
+	data, err := ReadSnapshotData(path)
 	if err != nil {
 		return s, err
 	}
-	if err = decodeStrict(data, &s); err != nil {
-		return s, fmt.Errorf("snapshot %s: %w", path, err)
+	return ParseSnapshot(data)
+}
+
+// ReadSnapshotData also bounds legacy discovery arrays used by diff.
+func ReadSnapshotData(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("snapshot must be a regular file")
+	}
+	return readSnapshotData(f)
+}
+
+func readSnapshotData(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, MaxSnapshotBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxSnapshotBytes {
+		return nil, fmt.Errorf("snapshot or history file exceeds 64 MiB limit")
+	}
+	return data, nil
+}
+
+func ParseSnapshot(data []byte) (Snapshot, error) {
+	var s Snapshot
+	if len(data) > MaxSnapshotBytes {
+		return s, fmt.Errorf("snapshot exceeds 64 MiB limit")
+	}
+	if err := decodeStrict(data, &s); err != nil {
+		return s, fmt.Errorf("snapshot: %w", err)
 	}
 	return s, s.Validate()
 }
@@ -214,7 +255,25 @@ func WriteSnapshot(path string, s Snapshot) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	return WriteJSONFile(path, s)
+	return writeSnapshotJSON(path, s)
+}
+
+// Apply the same bound on writes so successful output can always be read back.
+func writeSnapshotJSON(path string, value any) error {
+	var b boundedJSONBuffer
+	if err := json.NewEncoder(&b).Encode(value); err != nil {
+		return err
+	}
+	return WriteReportFile(path, b.Bytes())
+}
+
+type boundedJSONBuffer struct{ bytes.Buffer }
+
+func (b *boundedJSONBuffer) Write(p []byte) (int, error) {
+	if len(p) > MaxSnapshotBytes-b.Len() {
+		return 0, fmt.Errorf("snapshot or history file exceeds 64 MiB limit")
+	}
+	return b.Buffer.Write(p)
 }
 
 // WriteJSONFile keeps the previous file intact if encoding or writing fails.

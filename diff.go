@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/spf13/cobra"
 	"github.com/straticus1/ads-darkapi-io/darkprobe/scanner"
@@ -17,11 +16,11 @@ var diffCmd = &cobra.Command{
 	Long:  "Compare versioned snapshots with scope/completion checks, or two legacy discovery arrays offline. Missing observations do not prove a host or service is offline. Hosts are matched by IP, not device identity.",
 	Args:  cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		beforeData, err := os.ReadFile(args[0])
+		beforeData, err := scanner.ReadSnapshotData(args[0])
 		if err != nil {
 			return err
 		}
-		afterData, err := os.ReadFile(args[1])
+		afterData, err := scanner.ReadSnapshotData(args[1])
 		if err != nil {
 			return err
 		}
@@ -32,11 +31,11 @@ var diffCmd = &cobra.Command{
 		}
 		var diff scanner.ScanDiff
 		if beforeSnapshot {
-			before, err := scanner.ReadSnapshot(args[0])
+			before, err := scanner.ParseSnapshot(beforeData)
 			if err != nil {
 				return err
 			}
-			after, err := scanner.ReadSnapshot(args[1])
+			after, err := scanner.ParseSnapshot(afterData)
 			if err != nil {
 				return err
 			}
@@ -45,11 +44,11 @@ var diffCmd = &cobra.Command{
 				return err
 			}
 		} else {
-			before, err := readScan(args[0])
+			before, err := parseScan(beforeData, args[0])
 			if err != nil {
 				return err
 			}
-			after, err := readScan(args[1])
+			after, err := parseScan(afterData, args[1])
 			if err != nil {
 				return err
 			}
@@ -91,12 +90,15 @@ var diffCmd = &cobra.Command{
 func init() { rootCmd.AddCommand(diffCmd) }
 
 func readScan(path string) ([]scanner.Host, error) {
-	file, err := os.Open(path)
+	data, err := scanner.ReadSnapshotData(path)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
-	decoder := json.NewDecoder(file)
+	return parseScan(data, path)
+}
+
+func parseScan(data []byte, path string) ([]scanner.Host, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	var hosts []scanner.Host
 	if err := decoder.Decode(&hosts); err != nil {

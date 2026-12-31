@@ -18,7 +18,11 @@ var memoryHTML string
 func init() {
 	var html bool
 	var store string
+	var keepLast int
 	cmd := &cobra.Command{Use: "memory [SNAPSHOT...]", Short: "Review historical changes, identities and evidence quality offline", RunE: func(cmd *cobra.Command, args []string) error {
+		if keepLast < 1 || (cmd.Flags().Changed("keep-last") && store == "") {
+			return fmt.Errorf("--keep-last requires --store and a positive count")
+		}
 		if html && (outputFile == "" || jsonOutput) {
 			return fmt.Errorf("--html requires --output and cannot be combined with --json")
 		}
@@ -53,7 +57,7 @@ func init() {
 					}
 				}
 			}
-			report, err = scanner.StoredMemory(store, history)
+			report, err = scanner.StoredMemoryWithRetention(store, history, keepLast)
 		} else {
 			report, err = scanner.NetworkMemory(history)
 		}
@@ -74,6 +78,7 @@ func init() {
 		return scanner.WriteReportFile(outputFile, b.Bytes())
 	}}
 	cmd.Flags().StringVar(&store, "store", "", "Import snapshots into or read from a private history directory")
+	cmd.Flags().IntVar(&keepLast, "keep-last", scanner.DefaultKeepLast, "Keep the newest N snapshots across scopes after each import")
 	cmd.Flags().BoolVar(&html, "html", false, "Write a standalone interactive HTML report to --output")
 	rootCmd.AddCommand(cmd)
 }

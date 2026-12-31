@@ -1,3 +1,5 @@
+// Threats: mTLS and audience-bound JWTs reject unauthorized RPC admission and
+// TLS downgrades; they do not protect a compromised client or signing secret.
 package main
 
 import (
@@ -28,33 +30,37 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func authenticate(ctx context.Context, secret string) error {
+func authenticate(ctx context.Context, secret, issuer string) error {
 	md, _ := metadata.FromIncomingContext(ctx)
 	vals := md.Get("authorization")
 	if secret == "" || len(vals) != 1 || !strings.HasPrefix(vals[0], "Bearer ") {
 		return status.Error(codes.Unauthenticated, "missing or invalid authorization token")
 	}
+	options := []jwt.ParserOption{jwt.WithExpirationRequired(), jwt.WithAudience("darkprobed"), jwt.WithValidMethods([]string{"HS256", "HS384", "HS512"})}
+	if issuer != "" {
+		options = append(options, jwt.WithIssuer(issuer))
+	}
 	token, err := jwt.Parse(strings.TrimPrefix(vals[0], "Bearer "), func(t *jwt.Token) (interface{}, error) {
 		return []byte(secret), nil
-	}, jwt.WithExpirationRequired(), jwt.WithValidMethods([]string{"HS256", "HS384", "HS512"}))
+	}, options...)
 	if err != nil || !token.Valid {
 		return status.Error(codes.Unauthenticated, "invalid JWT token")
 	}
 	return nil
 }
 
-func jwtInterceptor(secret string) grpc.UnaryServerInterceptor {
+func jwtInterceptor(secret, issuer string) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-		if err := authenticate(ctx, secret); err != nil {
+		if err := authenticate(ctx, secret, issuer); err != nil {
 			return nil, err
 		}
 		return handler(ctx, req)
 	}
 }
 
-func jwtStreamInterceptor(secret string) grpc.StreamServerInterceptor {
+func jwtStreamInterceptor(secret, issuer string) grpc.StreamServerInterceptor {
 	return func(srv interface{}, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		if err := authenticate(stream.Context(), secret); err != nil {
+		if err := authenticate(stream.Context(), secret, issuer); err != nil {
 			return err
 		}
 		return handler(srv, stream)
@@ -229,6 +235,10 @@ func (s *server) GetOSPFInfo(ctx context.Context, req *pb.GetOSPFInfoRequest) (*
 	return out, nil
 }
 
+func serverTLSConfig(cert tls.Certificate, caPool *x509.CertPool) *tls.Config {
+	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: caPool}
+}
+
 func main() {
 	// Flags for daemon mode.
 	listenAddr := flag.String("listen", "localhost:50051", "gRPC listen address")
@@ -237,7 +247,13 @@ func main() {
 	caFile := flag.String("ca", "", "CA certificate for client verification (PEM)")
 	jwtSecret := flag.String("jwt-secret", "", "Deprecated: use --jwt-secret-file to avoid process-list exposure")
 	secretFile := flag.String("jwt-secret-file", "", "Private file containing the JWT validation secret")
+	issuer := flag.String("jwt-issuer", "", "Require this JWT issuer when configured")
 	flag.Parse()
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "jwt-secret" {
+			log.Print("Warning: --jwt-secret is deprecated; use --jwt-secret-file to avoid process-list exposure")
+		}
+	})
 
 	if *secretFile != "" {
 		if *jwtSecret != "" {
@@ -270,9 +286,9 @@ func main() {
 	if !caPool.AppendCertsFromPEM(caData) {
 		log.Fatalf("failed to append CA certs")
 	}
-	tlsCreds := credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: caPool})
+	tlsCreds := credentials.NewTLS(serverTLSConfig(cert, caPool))
 
-	opts := []grpc.ServerOption{grpc.Creds(tlsCreds), grpc.UnaryInterceptor(jwtInterceptor(*jwtSecret)), grpc.StreamInterceptor(jwtStreamInterceptor(*jwtSecret))}
+	opts := []grpc.ServerOption{grpc.Creds(tlsCreds), grpc.UnaryInterceptor(jwtInterceptor(*jwtSecret, *issuer)), grpc.StreamInterceptor(jwtStreamInterceptor(*jwtSecret, *issuer))}
 	grpcServer := grpc.NewServer(opts...)
 	pb.RegisterDarkProbeServiceServer(grpcServer, &server{})
 

@@ -1,5 +1,6 @@
 """Offline CLI checks with synthetic evidence."""
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -51,7 +52,7 @@ with tempfile.TemporaryDirectory() as tmp:
     original = archive.read_bytes()
     memory("--store", store, "--output", archive, success=False)
     alias = root / "alias"
-    alias.hardlink_to(archive)
+    os.link(archive, alias)
     memory("--store", store, "--output", alias, success=False)
     conflict = json.loads(b.read_text())
     conflict["capture"]["packets"] = 5
@@ -61,6 +62,12 @@ with tempfile.TemporaryDirectory() as tmp:
     archive.chmod(0o644)
     memory("--store", store, success=False)
     archive.chmod(0o600)
+    retained = json.loads(memory("--store", store, a, "--keep-last", "1"))
+    assert len(retained["windows"]) == 1
+    assert retained["windows"][0]["snapshot_id"] == report["windows"][1]["snapshot_id"]
+    assert len(json.loads(archive.read_text())["snapshots"]) == 1
+    memory("--store", store, a, "--keep-last", "0", success=False)
+    memory(a, "--keep-last", "1", success=False)
     archive.write_text("{}")
     memory("--store", store, a, success=False)
     assert archive.read_text() == "{}"

@@ -8,9 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/straticus1/ads-darkapi-io/darkprobe/internal/tlstest"
 	"github.com/straticus1/ads-darkapi-io/darkprobe/pkg/certs"
 	pb "github.com/straticus1/ads-darkapi-io/darkprobe/proto"
 	"google.golang.org/grpc"
@@ -133,5 +135,38 @@ func TestOutputFailure(t *testing.T) {
 	outputFile = filepath.Join(t.TempDir(), "missing", "scan.json")
 	if err := writeOutput([]int{1}); err == nil {
 		t.Fatal("expected write failure")
+	}
+}
+
+func TestClientRejectsTLS12Server(t *testing.T) {
+	dir := t.TempDir()
+	if err := certs.GenerateMTLSCerts(dir); err != nil {
+		t.Fatal(err)
+	}
+	load := func(name string) tls.Certificate {
+		cert, err := tls.LoadX509KeyPair(filepath.Join(dir, name+".crt"), filepath.Join(dir, name+".key"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert
+	}
+	ca, err := os.ReadFile(filepath.Join(dir, "ca.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(ca) {
+		t.Fatal("invalid CA")
+	}
+	clientConfig := clientTLSConfig(load("client"), pool)
+	clientConfig.ServerName = "localhost"
+	serverConfig := &tls.Config{Certificates: []tls.Certificate{load("server")}, ClientCAs: pool, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}
+	serverErr, clientErr := tlstest.Handshake(t, serverConfig, clientConfig)
+	if serverErr == nil || clientErr == nil || !strings.Contains(serverErr.Error(), "versions") {
+		t.Fatalf("expected version rejection: server=%v client=%v", serverErr, clientErr)
+	}
+	serverConfig.MinVersion, serverConfig.MaxVersion = tls.VersionTLS13, tls.VersionTLS13
+	if serverErr, clientErr := tlstest.Handshake(t, serverConfig, clientConfig); serverErr != nil || clientErr != nil {
+		t.Fatalf("TLS 1.3 mTLS failed: server=%v client=%v", serverErr, clientErr)
 	}
 }

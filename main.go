@@ -1,3 +1,5 @@
+// Threats: verified TLS 1.3 prevents daemon impersonation and protocol downgrade;
+// it does not protect credentials on a compromised endpoint.
 package main
 
 import (
@@ -97,6 +99,10 @@ var rootCmd = &cobra.Command{
 
 // ── Remote client ─────────────────────────────────────────────────────────────
 
+func clientTLSConfig(cert tls.Certificate, caPool *x509.CertPool) *tls.Config {
+	return &tls.Config{RootCAs: caPool, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}
+}
+
 // getRemoteClient dials the daemon with mTLS + JWT. Caller must defer conn.Close().
 func getRemoteClient(parent context.Context) (*grpc.ClientConn, pb.DarkProbeServiceClient, context.Context, error) {
 	caData, err := os.ReadFile(tlsCertFile)
@@ -111,7 +117,7 @@ func getRemoteClient(parent context.Context) (*grpc.ClientConn, pb.DarkProbeServ
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("load client certificate/key (--client-cert and --client-key): %w", err)
 	}
-	creds := credentials.NewTLS(&tls.Config{RootCAs: cp, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	creds := credentials.NewTLS(clientTLSConfig(cert, cp))
 	conn, err := grpc.NewClient(daemonAddr, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to create gRPC client: %v", err)
@@ -187,6 +193,9 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&endpointFlag, "endpoint", "", "Opt in to reporting with an explicit HTTPS endpoint")
 	rootCmd.PersistentFlags().StringVar(&apiKeyFile, "api-key-file", "", "Private DarkAPI token file (preferred over --api-key)")
 	rootCmd.PersistentFlags().StringVar(&apiKeyFlag, "api-key", "", "DarkAPI key (or set DARKAPI_TOKEN)")
+	if err := rootCmd.PersistentFlags().MarkDeprecated("api-key", "use --api-key-file to avoid process-list exposure"); err != nil {
+		panic(err)
+	}
 	rootCmd.PersistentFlags().StringVar(&daemonAddr, "daemon-addr", "", "gRPC daemon address (e.g. localhost:50051)")
 	rootCmd.PersistentFlags().StringVar(&tlsCertFile, "tls", "", "CA cert for mTLS (PEM)")
 	rootCmd.PersistentFlags().StringVar(&clientCertFile, "client-cert", "", "Client certificate for mTLS (PEM)")
